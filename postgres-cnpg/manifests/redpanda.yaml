@@ -55,7 +55,9 @@ spec:
   restartPolicy: Never
   containers:
     - name: bench
-      image: python:3.12-slim
+      # Preload a reviewed image with psycopg2 and kafka before the separate CLI drill.
+      image: db-labs/kafka-bench:local
+      imagePullPolicy: Never
       command: ["sleep", "86400"]
       env:
         - name: PGHOST

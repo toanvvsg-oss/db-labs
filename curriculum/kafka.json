@@ -1,0 +1,94 @@
+[
+  {
+    "id": 3,
+    "title": "Trace order across Kafka partitions",
+    "summary": "Route order events by key, then see which sequencing guarantees survive parallel consumption.",
+    "minutes": 18,
+    "level": "Beginner",
+    "mode": "model",
+    "explain": [
+      "Kafka appends records to partition logs. The offset is a position within one partition. Partition 0 offset 42 and partition 1 offset 42 identify different records. Comparing the two numbers cannot tell you which event happened first.",
+      "In this model a producer consistently routes a given order ID to the same partition. Partition 0 contains o-17 Created at offset 41 and o-17 Paid at 42. Partition 1 contains o-93 Created at offset 88 and o-93 Cancelled at 89. Assume the producers append each order’s events in the intended sequence. Both partitions can be read at the same time, and Paid can be observed before Created from the other partition.",
+      "Partitioning gives the log an order. Application concurrency can still change completion order if a worker dispatches multiple records from one partition asynchronously. Keep dependent effects in sequence, or attach a version and make updates reject stale versions. Stable routing also matters when adding partitions because a hash-based mapping can change."
+    ],
+    "nodes": ["Order ID key", "Partition routing", "Partition 0", "Partition 1", "Consumer effects"],
+    "states": [
+      {"label": "Key records", "active": 0, "detail": "Use o-17 and o-93 as keys. The order ID is the scope that needs a sequence. A random key per event can split one order across partitions."},
+      {"label": "Route keys", "active": 1, "detail": "This model routes o-17 to partition 0 and o-93 to partition 1. A key identifies a routing choice within the current partition layout."},
+      {"label": "Read partition 0", "active": 2, "detail": "o-17 Created @41 is before o-17 Paid @42 in this log. Reading that partition by increasing offsets preserves this sequence."},
+      {"label": "Read partition 1", "active": 3, "detail": "o-93 Created @88 is before o-93 Cancelled @89. Those offsets give no sequence relative to o-17 events in partition 0."},
+      {"label": "Apply effects", "active": 4, "detail": "If o-17 Paid finishes before o-17 Created in an asynchronous worker, the consumer broke the application’s ordering requirement even though the partition log was ordered."}
+    ],
+    "task": "Write down two valid interleavings of the four events. Preserve each order’s sequence. Then explain what would change if the producer used a fresh random key for every event.",
+    "hint": "Treat each partition as a separate ordered list. At each step choose the first remaining record from either list.",
+    "solution": "Valid interleaving A: o-17 Created, o-17 Paid, o-93 Created, o-93 Cancelled.\nValid interleaving B: o-93 Created, o-17 Created, o-93 Cancelled, o-17 Paid.\nAn event-specific random key can put the Created and Paid records of one order into different partitions, removing the ordering guarantee for that order.",
+    "experiment": "Now suppose a single enterprise tenant is responsible for 40% of all events. Compare keying by tenant ID with keying by order ID. Where would work concentrate? Which key matches the ordering requirement in this exercise?",
+    "reflect": "Before choosing a key, name the entity whose changes must be applied in order. A narrower key may distribute load better, while a broader key can preserve a stronger sequence at the cost of parallelism.",
+    "question": "The two partitions are consumed concurrently. Which guarantee can the application rely on?",
+    "choices": ["Offset 41 must be read before offset 88 even across partitions.", "The records for o-17 have a defined order in partition 0, and their effects stay ordered if the consumer applies them in sequence.", "A consumer group always applies all topic events in producer timestamp order."],
+    "correct": 1,
+    "why": "Kafka orders the partition log. Cross-partition scheduling and asynchronous application work need their own ordering rules."
+  },
+  {
+    "id": 4,
+    "title": "Replay safely from a committed offset",
+    "summary": "Separate the fetched position, the durable checkpoint, and the side effect that must survive a crash.",
+    "minutes": 22,
+    "level": "Intermediate",
+    "mode": "model",
+    "explain": [
+      "A group checkpoint stores the next offset to resume from for a partition. If the checkpoint is 120, the consumer resumes at 120. It can fetch records through 124 and advance its in-memory position to 125 while the durable checkpoint stays at 120.",
+      "Suppose the handler successfully writes rows for offsets 120 and 121 into PostgreSQL before committing Kafka offset 122. If the process crashes before committing 122, the replacement consumer reads 120 and 121 again. If it commits 125 before the database effects are durable, a crash can skip records whose effects were never applied.",
+      "For this external sink, use an event ID protected by a unique constraint and make duplicate processing harmless. Where the handler updates multiple tables, record the event ID and all database effects in the same transaction. Keep the committed offset behind the highest contiguous range of successful records, particularly when processing in parallel.",
+      "A deliberate replay requires the records to still exist under the topic’s retention and compaction policy. Use a separate consumer group and a scratch destination when inspecting history, or define a controlled reset plan for a stopped production group. Replaying external effects into the original sink requires idempotency."
+    ],
+    "nodes": ["Resume at 120", "Fetch 120–124", "Apply 120–121", "Commit next 122", "Crash and retry"],
+    "states": [
+      {"label": "Resume", "active": 0, "detail": "The durable group checkpoint is 120, which means 120 is the first offset to read."},
+      {"label": "Fetch", "active": 1, "detail": "The consumer has records through 124 in memory. Fetching them advances the in-memory position and leaves the durable checkpoint at 120."},
+      {"label": "Write effects", "active": 2, "detail": "The PostgreSQL transaction for each of 120 and 121 has committed. Offsets 122–124 still need work, so checkpointing 125 now would be unsafe."},
+      {"label": "Commit checkpoint", "active": 3, "detail": "Checkpoint 122 only after the effects for 120 and 121 are durable. The next consumer then resumes at 122."},
+      {"label": "Crash before checkpoint", "active": 4, "detail": "After a crash before checkpoint 122 was committed, the replacement reads 120 and 121 again. A unique event ID lets it identify those attempts as duplicates."}
+    ],
+    "task": "Compare a crash just before and just after committing 122. For each crash, write down the first offset the replacement reads and which database effects might be repeated.",
+    "hint": "The durable offset represents where to resume. Reading ahead changes the consumer’s memory and can leave the stored offset untouched.",
+    "solution": "Crash before the commit: the replacement starts at 120. It re-reads 120 and 121, whose database effects already committed.\nCrash after the commit: the replacement starts at 122. Its first work is the previously unprocessed record.\nProtect the database effects with a unique event identity and store that identity in the same transaction as the effect.",
+    "experiment": "Assume 122 succeeds but 121 failed and only 120 was previously committed to the database. Which next offset can you safely checkpoint? Explain why committing through 122 would skip a gap on restart.",
+    "reflect": "Choose whether retries are harmless before deciding when to commit offsets. Identify an event identity whose meaning survives a retry and check how long Kafka retains the history you intend to replay.",
+    "question": "A consumer fetches offsets 120–124, durably applies 120 and 121, then crashes before changing its stored checkpoint of 120. What does its replacement do?",
+    "choices": ["Resume at 125 because that was the fetched position.", "Resume at 122 because the database already contains 120 and 121.", "Resume at 120 and potentially attempt effects for 120 and 121 again."],
+    "correct": 2,
+    "why": "Restart uses the committed group checkpoint. Fetch position and external database commits do not change it."
+  },
+  {
+    "id": 5,
+    "title": "Diagnose Kafka lag and backpressure",
+    "summary": "Measure how quickly a backlog grows or drains, then distinguish partition skew from a slow downstream sink.",
+    "minutes": 24,
+    "level": "Intermediate",
+    "mode": "model",
+    "explain": [
+      "Offset lag is commonly the difference between a partition’s log-end offset and its group checkpoint. If the log end is 52,000 and the committed next offset is 46,000, lag is 6,000 offsets. The time since the oldest available unprocessed event answers a different question. Batch commits, offset gaps, and changing arrival rates can make offset lag a poor estimate of seconds behind.",
+      "Consider a hot partition at a steady 180 events/s while its consumer commits 120 events/s. Lag grows by about 60 events/s. If the sink improves to 240 events/s with arrivals unchanged, the group drains the backlog at about 60 events/s. A 6,000-event backlog then takes roughly 100 seconds to clear under the model’s constant rates.",
+      "Within a consumer group one partition is assigned to one active consumer at a time. More consumers can help if existing consumers are overloaded and enough partitions are available to redistribute. A single hot partition or a shared database already at capacity may see little benefit from adding consumers. Check partition-level rates, commit latency, sink saturation, and whether assignments are stable.",
+      "A consumer can bound its in-flight queue and pause intake from affected partitions to protect the sink. Pausing moves the queue into Kafka and limits memory growth. It can increase offset lag until the sink recovers. Keep consumer polling within its configured limits and resume when the sink has capacity."
+    ],
+    "nodes": ["Producer rate", "Per-partition lag", "Bounded intake", "Database sink", "Commit progress"],
+    "states": [
+      {"label": "Read arrival rate", "active": 0, "detail": "The hot partition receives 180 events/s. Other partitions in this group remain close to their checkpoints."},
+      {"label": "Measure lag", "active": 1, "detail": "Log end 52,000 minus committed next offset 46,000 gives 6,000 offsets of lag. At 120 commits/s the backlog grows by about 60 events/s."},
+      {"label": "Apply backpressure", "active": 2, "detail": "Bound the number of in-flight records and temporarily pause intake on the affected partition. The backlog remains durable in Kafka while consumer memory and sink demand stay bounded."},
+      {"label": "Restore sink capacity", "active": 3, "detail": "The sink can now sustain 240 events/s. With 180 events/s arriving, the backlog drains at 60 events/s."},
+      {"label": "Verify recovery", "active": 4, "detail": "6,000 events at 60 events/s take around 100 seconds to drain, assuming rates stay steady. Check both commit progress and the age of outstanding events."}
+    ],
+    "task": "Calculate the backlog after 30 seconds at 180 arrivals/s and 120 commits/s, starting from 6,000. Then calculate the drain time at 240 commits/s if arrivals stay at 180/s.",
+    "hint": "Compute the net change per second first. For drain time use the backlog measured at the point when capacity recovers.",
+    "solution": "Growth: (180 − 120) × 30 = 1,800 events.\nBacklog after 30 s: 6,000 + 1,800 = 7,800 events.\nDrain: 240 − 180 = 60 events/s.\nTime to catch up: 7,800 ÷ 60 = 130 s, assuming constant rates and one offset per event.",
+    "experiment": "Compare two dashboards. One shows that only partition 3 has growing lag while its arrival rate is much higher than all others. The other shows lag rising across all partitions while database commit latency spikes. List one measurement you would inspect next for each dashboard.",
+    "reflect": "An intervention can lower consumer memory while growing Kafka lag. Judge success using the symptom it is meant to address, the per-partition service rate, and whether the oldest unprocessed records are getting younger.",
+    "question": "Only one partition has sustained lag, and all partitions already have their own active consumer. What is the strongest next investigation?",
+    "choices": ["Check that partition’s key distribution and its sink service rate before adding more consumers.", "Add consumers to the same group until multiple active consumers share that partition.", "Commit the log-end offset to catch up without processing the backlog."],
+    "correct": 0,
+    "why": "A single partition has one active consumer within the group. Key skew or excess per-record work can make that partition fall behind even when other consumers have capacity."
+  }
+]

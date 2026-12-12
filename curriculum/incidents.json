@@ -1,0 +1,557 @@
+[
+  {
+    "id": 1,
+    "title": "High CPU on the reporting endpoint",
+    "summary": "Reproduce an inefficient report on tiny PostgreSQL fixtures and repair its query shape.",
+    "minutes": 17,
+    "level": "Advanced",
+    "mode": "pg",
+    "explain": [
+      "Incident signal: a report grew more expensive as both sales and refunds grew. High CPU alone cannot localize the work. Compare query frequency and time with plan row counts before changing anything. Here, a tiny PostgreSQL fixture exposes the plan shape safely without generating sustained load.",
+      "The original view joins two one-to-many relationships before aggregating. For account 1, two sales meet two refunds and produce four joined pairs. Each sale and refund enters the sum twice, so the view reports 220 instead of 110. With thousands of each per account, the same multiplicative work can consume CPU and produce wrong totals.",
+      "Aggregate each child table at account grain before joining. Each child aggregate then has at most one row per account. Preserve accounts without children via LEFT JOIN and COALESCE. Validate corrected amounts as well as plan shape. In a real incident, measure query frequency and normalized rows per call after deploying the corrected query."
+    ],
+    "nodes": [
+      "Report request",
+      "Sales rows",
+      "Refund rows",
+      "Existing view",
+      "Corrected totals"
+    ],
+    "states": [
+      {
+        "label": "Regression",
+        "active": 0,
+        "detail": "The same report now takes longer. Traffic volume is stable."
+      },
+      {
+        "label": "Sales sample",
+        "active": 1,
+        "detail": "Account 1 has sales of 100 and 50. Expected billed total is 150."
+      },
+      {
+        "label": "Refund sample",
+        "active": 2,
+        "detail": "Account 1 has refunds of 10 and 30. Expected refunded total is 40."
+      },
+      {
+        "label": "View sample",
+        "active": 3,
+        "detail": "Account 1 reports net 220. Inspect the join’s actual rows before its aggregate."
+      },
+      {
+        "label": "Acceptance",
+        "active": 4,
+        "detail": "Account 1 must be 110, account 2 must be 65, and the account with no activity must still appear."
+      }
+    ],
+    "task": "Inspect account_net and its plan. Rewrite it to return the net amount at account grain without multiplying child rows.",
+    "hint": "Calculate each child table’s total per account in its own subquery before joining. Preserve missing child totals as zero.",
+    "solution": "CREATE OR REPLACE VIEW account_net AS\nWITH order_totals AS (\n  SELECT account_id, sum(amount) AS billed FROM sales GROUP BY account_id\n), refund_totals AS (\n  SELECT account_id, sum(amount) AS refunded FROM refunds GROUP BY account_id\n)\nSELECT a.id, coalesce(o.billed, 0) - coalesce(r.refunded, 0) AS net\nFROM accounts a\nLEFT JOIN order_totals o ON o.account_id = a.id\nLEFT JOIN refund_totals r ON r.account_id = a.id;",
+    "experiment": "Add a third refund to account 1 in your disposable session and predict the old and new plan row counts. Use a transaction and roll back your extra fixture.",
+    "reflect": "What evidence distinguishes a correctness bug from a pure CPU regression? Which runtime metrics would you compare before and after a production change?",
+    "question": "If an account has 200 sales and 80 refunds, how many matching pairs enter the original aggregate for that account?",
+    "choices": [
+      "280",
+      "16,000",
+      "200"
+    ],
+    "correct": 1,
+    "why": "Every sale joins to every refund for that account. Aggregate each relation first to keep at most one matching row per child relation.",
+    "seed": "CREATE TABLE accounts (id integer PRIMARY KEY);\nCREATE TABLE sales (account_id integer NOT NULL REFERENCES accounts, amount integer NOT NULL);\nCREATE TABLE refunds (account_id integer NOT NULL REFERENCES accounts, amount integer NOT NULL);\nINSERT INTO accounts VALUES (1), (2), (3);\nINSERT INTO sales VALUES (1, 100), (1, 50), (2, 70);\nINSERT INTO refunds VALUES (1, 10), (1, 30), (2, 5);\nCREATE VIEW account_net AS\nSELECT a.id, coalesce(sum(s.amount), 0) - coalesce(sum(r.amount), 0) AS net\nFROM accounts a\nLEFT JOIN sales s ON s.account_id = a.id\nLEFT JOIN refunds r ON r.account_id = a.id\nGROUP BY a.id;",
+    "checkSql": "SELECT count(*) = 3 AND count(*) FILTER (WHERE (id, net) IN ((1, 110), (2, 65), (3, 0))) = 3 FROM account_net;",
+    "commands": [
+      {
+        "session": "A",
+        "code": "SELECT * FROM account_net ORDER BY id;\nEXPLAIN (ANALYZE, BUFFERS, TIMING OFF) SELECT * FROM account_net;",
+        "note": "Read the incorrect result and find the expanded row count below the aggregate."
+      },
+      {
+        "session": "A",
+        "code": "CREATE OR REPLACE VIEW account_net AS\nWITH order_totals AS (\n  SELECT account_id, sum(amount) AS billed FROM sales GROUP BY account_id\n), refund_totals AS (\n  SELECT account_id, sum(amount) AS refunded FROM refunds GROUP BY account_id\n)\nSELECT a.id, coalesce(o.billed, 0) - coalesce(r.refunded, 0) AS net\nFROM accounts a\nLEFT JOIN order_totals o ON o.account_id = a.id\nLEFT JOIN refund_totals r ON r.account_id = a.id;",
+        "note": "Reduce each child table to account grain, then replace the disposable report view."
+      },
+      {
+        "session": "B",
+        "code": "SELECT * FROM account_net ORDER BY id;\nEXPLAIN (ANALYZE, BUFFERS, TIMING OFF) SELECT * FROM account_net;",
+        "note": "Verify committed results from a second session and inspect the changed plan."
+      }
+    ]
+  },
+  {
+    "id": 2,
+    "title": "A checkout stops responding",
+    "summary": "Use two real PostgreSQL sessions to distinguish a blocked writer from a slow query.",
+    "minutes": 16,
+    "level": "Intermediate",
+    "mode": "pg",
+    "explain": [
+      "The modeled customer reports a hung checkout. Reproduce its database symptom safely with a time-limited update against one synthetic ticket. In A, SELECT FOR UPDATE locks the ticket until the transaction ends even after A’s statement returns. A can look idle while B cannot update the same row.",
+      "In B, set lock_timeout for the attempt to get a clear SQLSTATE 55P03 instead of an indefinite wait. While a query is still waiting, pg_blocking_pids can identify the blocking backend. Inspect transaction age, session owner, and query context before acting. An ordinary MVCC read can still show the last committed version.",
+      "In this practice scenario A represents an abandoned change. Roll it back, then retry B’s update and verify it from a fresh connection. A production owner must decide whether to commit or roll back. Blind retries from many clients add queueing until the blocker releases its lock."
+    ],
+    "nodes": [
+      "Checkout",
+      "SQL session B",
+      "Ticket row",
+      "SQL session A",
+      "Fresh verifier"
+    ],
+    "states": [
+      {
+        "label": "Request stalls",
+        "active": 0,
+        "detail": "Other reads still succeed while one checkout stops responding."
+      },
+      {
+        "label": "Waiting statement",
+        "active": 1,
+        "detail": "B updates ticket 42 and waits instead of consuming sustained CPU."
+      },
+      {
+        "label": "Inspection",
+        "active": 2,
+        "detail": "A plain read sees the last committed row state."
+      },
+      {
+        "label": "Owner found",
+        "active": 3,
+        "detail": "The blocker’s transaction remains open after its preceding statement returned."
+      },
+      {
+        "label": "Verify service",
+        "active": 4,
+        "detail": "A new connection must see ticket 42 resolved after the writer retries."
+      }
+    ],
+    "task": "Use A to hold a row lock. Reproduce the bounded wait in B, release the abandoned transaction in A, and resolve ticket 42 in B.",
+    "hint": "A’s transaction remains open after SELECT FOR UPDATE. B’s UPDATE can use lock_timeout to demonstrate the wait without hanging the lab.",
+    "solution": "A: BEGIN and SELECT ticket 42 FOR UPDATE. B: attempt the UPDATE with a two-second lock timeout. A: ROLLBACK. B: retry the UPDATE and verify the returned state.",
+    "experiment": "In A, hold the lock again and run a plain SELECT in B before attempting a write. Compare the visible committed value with the update attempt.",
+    "reflect": "What must you know about a transaction before canceling its query or terminating its connection?",
+    "question": "Why can an ordinary read return promptly while the update waits on the same row?",
+    "choices": [
+      "The read sees a committed row version through MVCC; the update needs the row lock.",
+      "Read queries release other sessions’ locks.",
+      "The update waits because there are no connections left."
+    ],
+    "correct": 0,
+    "why": "MVCC provides a suitable visible version for a read. Conflicting writers coordinate through locks on the target row.",
+    "seed": "CREATE TABLE tickets (id integer PRIMARY KEY, status text NOT NULL);\nINSERT INTO tickets VALUES (42, 'queued'), (43, 'queued');",
+    "checkSql": "SELECT EXISTS (SELECT FROM tickets WHERE id = 42 AND status = 'resolved') AND EXISTS (SELECT FROM tickets WHERE id = 43 AND status = 'queued');",
+    "commands": [
+      {
+        "session": "A",
+        "code": "BEGIN;\nSELECT * FROM tickets WHERE id = 42 FOR UPDATE;",
+        "note": "A acquires the lock and keeps the transaction open after the SELECT."
+      },
+      {
+        "session": "B",
+        "code": "SET lock_timeout = '2s';\nUPDATE tickets SET status = 'resolved' WHERE id = 42;",
+        "note": "Expect a lock-timeout error. The implicit transaction ends, and the session can run another command."
+      },
+      {
+        "session": "A",
+        "code": "ROLLBACK;",
+        "note": "Discard the abandoned transaction and release its row lock."
+      },
+      {
+        "session": "B",
+        "code": "UPDATE tickets SET status = 'resolved' WHERE id = 42 RETURNING id, status;",
+        "note": "Retry after releasing the blocker. Confirm the intended row changes."
+      }
+    ]
+  },
+  {
+    "id": 3,
+    "title": "Intermittent errors on new connections",
+    "summary": "Diagnose a modeled connection storm and size pools with explicit headroom.",
+    "minutes": 16,
+    "level": "Intermediate",
+    "mode": "model",
+    "explain": [
+      "This incident uses a simulated PostgreSQL snapshot. New application connections receive a reserved-slot error while existing connections keep serving queries. The server has max_connections 200 and reserves 3 for superusers. The snapshot shows 196 ordinary sessions, so a request burst can exhaust the remaining normal slot.",
+      "Classify occupancy before acting. The model shows 136 idle sessions, 42 active sessions, and 18 idle in transaction. Since application pods doubled to 24 and each pool can open up to 20 sessions, the configured fan-out is 480. The idle-in-transaction sessions deserve separate owner and age review because they can hold locks and old snapshots.",
+      "A first sizing proposal is a limit of six per pod: 144 maximum from 24 pods. Budget 35 other ordinary connections, leaving 18 of the 197 ordinary slots free. Roll the pool cap out gradually and check both server occupancy and application pool wait time. Retries need bounded backoff so a restart does not multiply the burst."
+    ],
+    "nodes": [
+      "New requests",
+      "App pools",
+      "Session states",
+      "Capacity budget"
+    ],
+    "states": [
+      {
+        "label": "Connection errors",
+        "active": 0,
+        "detail": "A burst sees “remaining connection slots are reserved.” Existing requests still complete."
+      },
+      {
+        "label": "Deployment change",
+        "active": 1,
+        "detail": "Replica count rose from 12 to 24. Each application pool allows 20 sessions."
+      },
+      {
+        "label": "Database snapshot",
+        "active": 2,
+        "detail": "136 idle + 42 active + 18 idle in transaction = 196 normal connections. Average CPU remains moderate."
+      },
+      {
+        "label": "Plan and verify",
+        "active": 3,
+        "detail": "Use a budget of 197 ordinary slots. Account for other services and leave room for surges."
+      }
+    ],
+    "task": "Explain the connection failures using the snapshot, propose a pool cap with 35 other sessions, and identify two metrics that show whether the mitigation is working.",
+    "hint": "Use ordinary capacity, multiply per-pod cap by replica count, then subtract reserved headroom. Separate idle from idle in transaction.",
+    "solution": "This modeled server has 197 ordinary slots and 196 occupied. Twenty-four pools of 20 permit 480 potential client connections. Cap each at six for 144 plus 35 held by other services, leaving 18 ordinary slots of headroom. Track database occupancy by state and app pool queue or acquire latency, then investigate the oldest idle-in-transaction owners.",
+    "experiment": "Recalculate the budget at 30 application pods. Which pool limit gives at least 15 ordinary slots of headroom if the other workload stays at 35?",
+    "reflect": "How would you tell whether smaller pools smoothed demand or merely shifted the outage from PostgreSQL to the application queue?",
+    "question": "Why investigate idle-in-transaction sessions separately from idle pooled connections?",
+    "choices": [
+      "Only idle pooled connections consume server slots.",
+      "Idle-in-transaction sessions can also retain locks and old snapshots.",
+      "Idle-in-transaction sessions prove the server has run out of CPU."
+    ],
+    "correct": 1,
+    "why": "Both occupy connections. An open transaction can additionally preserve locks and snapshot visibility, even without executing a statement."
+  },
+  {
+    "id": 4,
+    "title": "Recent writes disappear on one reader",
+    "summary": "Diagnose modeled replica staleness by comparing WAL movement and application.",
+    "minutes": 18,
+    "level": "Advanced",
+    "mode": "model",
+    "explain": [
+      "This is a model of a PostgreSQL primary and one read replica. An update is visible on the primary but the reader returns the previous value. Identify where progress stalled using current, sent, flush, and replay positions. LSN differences measure bytes of WAL, while apply delay in seconds and user-visible staleness require separate observations.",
+      "The modeled current and sent LSN are 0/3400000. Flush is 0/33F0000, only 64 KiB behind. Replay sits at 0/3000000, about 3.94 MiB behind flush. Thirty seconds later current grows by another 2 MiB while replay stays fixed. The gap is mainly between durable receipt and apply.",
+      "A read-only check on the standby reports that WAL replay is paused. Confirm who paused it and why before resuming. Route read-after-write requests to the primary or gate them on a known replay position while the reader catches up. Confirm the exact missing update appears after replay advances."
+    ],
+    "nodes": [
+      "Primary commit",
+      "Send position",
+      "Standby flush",
+      "Standby replay",
+      "App reads"
+    ],
+    "states": [
+      {
+        "label": "Mismatch",
+        "active": 4,
+        "detail": "A recent update is visible on the primary. The reader still returns the previous value."
+      },
+      {
+        "label": "Transport",
+        "active": 1,
+        "detail": "Current and sent LSN match at 0/3400000."
+      },
+      {
+        "label": "Durable on reader",
+        "active": 2,
+        "detail": "Standby flush is 0/33F0000."
+      },
+      {
+        "label": "Apply stalled",
+        "active": 3,
+        "detail": "Replay remains at 0/3000000 over 30 seconds, and the replay pause check returns true."
+      },
+      {
+        "label": "Recovery evidence",
+        "active": 4,
+        "detail": "Use advancing replay and the expected row value to verify recovery."
+      }
+    ],
+    "task": "Compute the two LSN gaps, identify the stalled stage, and choose a temporary routing mitigation and recovery check.",
+    "hint": "Read the current-to-flush gap separately from flush-to-replay. Compare consecutive snapshots before calling a gap stable.",
+    "solution": "The primary-to-flush gap is 64 KiB, while the flush-to-replay gap is 63 × 64 KiB, about 3.94 MiB. The persistent replay position and explicit pause indicate apply is stalled. Confirm the pause owner, route read-after-write traffic to the primary, and verify the reader catches up and returns the expected version after authorized recovery.",
+    "experiment": "Change the model so sent stays fixed while current grows. Which part of the pipeline would you inspect next and what follow-up data would distinguish causes?",
+    "reflect": "How could a replica have durable WAL for a transaction but return an older version of a row?",
+    "question": "Which evidence points most directly to an apply-side problem in this snapshot?",
+    "choices": [
+      "The replay LSN stays fixed while the flush LSN nearly follows the primary.",
+      "The app can connect to both endpoints.",
+      "The primary reports the same current and sent LSN."
+    ],
+    "correct": 0,
+    "why": "Most missing progress is between flush and replay, and that gap grows while transport and durable receipt continue."
+  },
+  {
+    "id": 5,
+    "title": "Writes fail on a growing volume",
+    "summary": "Triage modeled disk exhaustion without deleting files managed by PostgreSQL.",
+    "minutes": 20,
+    "level": "Advanced",
+    "mode": "model",
+    "explain": [
+      "This is a simulated disk incident. Database write errors mention insufficient space and the volume is full. A directory breakdown shows growth concentrated in pg_wal while relation size is stable. Use the breakdown to focus the investigation and preserve recovery evidence before taking action.",
+      "Both archive failures and replication slots can retain WAL. Here archive progress keeps advancing and failed_count is flat. The same inactive logical slot keeps an old restart_lsn while the current LSN increases. The gap to that slot is 76 GiB, consistent with the observed WAL retention. Confirm the downstream owner before making irreversible slot changes.",
+      "First stop further pressure where feasible and arrange additional space through the platform’s storage mechanism. Preserve PostgreSQL-managed WAL. Bring the downstream consumer back to advance its slot, or make a documented owner-approved resnapshot decision if the inactive consumer cannot safely resume. Verify free space, slot restart_lsn progress, and successful writes after mitigation."
+    ],
+    "nodes": [
+      "Write errors",
+      "Volume usage",
+      "Archive status",
+      "Slot state",
+      "Recovery"
+    ],
+    "states": [
+      {
+        "label": "Customer impact",
+        "active": 0,
+        "detail": "Writes return a disk-space error. Healthy relations from the previous snapshot have stable sizes."
+      },
+      {
+        "label": "Directory growth",
+        "active": 1,
+        "detail": "pg_wal consumes 78 GiB of the 100 GiB volume."
+      },
+      {
+        "label": "Archive progressing",
+        "active": 2,
+        "detail": "Recent archived WAL advances and failed_count stays unchanged."
+      },
+      {
+        "label": "Retained position",
+        "active": 3,
+        "detail": "An inactive logical consumer’s restart_lsn is unchanged and approximately 76 GiB behind."
+      },
+      {
+        "label": "Recovery evidence",
+        "active": 4,
+        "detail": "Track free space, successful writes, the slot position and downstream consistency."
+      }
+    ],
+    "task": "Identify the modeled retention mechanism. Specify an immediate mitigation and the decisions necessary before changing any slot.",
+    "hint": "Check last_archived_wal and failed_count alongside replication slot active and restart_lsn. Determine whether a downstream consumer depends on retained WAL.",
+    "solution": "The evidence points to the inactive logical slot retaining WAL. Reduce write pressure and arrange storage headroom first. Coordinate repair with the downstream consumer owner and verify the slot position advances when it reconnects. Any decision to remove an obsolete slot needs dependency confirmation and a plan to rebuild downstream state.",
+    "experiment": "Change the snapshot to show no inactive slots and repeated failures on one archive segment. Describe how your diagnosis and next check would change.",
+    "reflect": "Why might lowering max_wal_size fail to reclaim enough space while a replication slot is still needed?",
+    "question": "Which checkpoint best demonstrates that the specific retention issue is improving?",
+    "choices": [
+      "The application pod has restarted.",
+      "The slot restart_lsn advances and free volume space begins to recover.",
+      "The database reports that a checkpoint ran once."
+    ],
+    "correct": 1,
+    "why": "The retained position must move or be deliberately retired so PostgreSQL can release WAL it no longer needs. Free-space recovery verifies the operational effect."
+  },
+  {
+    "id": 6,
+    "title": "Recent orders load slowly",
+    "summary": "Inspect a real MongoDB execution plan and improve a filtered, ordered query.",
+    "minutes": 17,
+    "level": "Intermediate",
+    "mode": "mongo",
+    "explain": [
+      "The service needs the five newest paid orders for one tenant. The fixture has an increasing sequence, many tenants, and mixed statuses. Capture nReturned, totalDocsExamined, totalKeysExamined, and the stages that select and order rows. A short result can hide a lot of work.",
+      "The initial fixture has only its default _id index. An index ordered by tenant, status, and descending sequence aligns both equality predicates before the requested sort. The winning plan can then seek to the target slice and stop after finding the five newest matches. Index maintenance still costs storage and write work.",
+      "Use the same query and exact filter before and after the change so the measurements are comparable. Check the result identifiers as well as execution stats. An index that supports a different tenant or a different sort is weak evidence about this request path."
+    ],
+    "nodes": [
+      "Orders request",
+      "Equality filters",
+      "Newest order",
+      "Plan counters",
+      "Index candidate"
+    ],
+    "states": [
+      {
+        "label": "Symptom",
+        "active": 0,
+        "detail": "This endpoint loads five rows but becomes slower as orders accumulate."
+      },
+      {
+        "label": "Read the shape",
+        "active": 1,
+        "detail": "Two exact filters are present: tenant 7 and paid status."
+      },
+      {
+        "label": "Ordering",
+        "active": 2,
+        "detail": "The query asks for the newest sequence first, then limits to five."
+      },
+      {
+        "label": "Measure work",
+        "active": 3,
+        "detail": "Collect returned rows, examined documents and keys, plus scan and sort stages."
+      },
+      {
+        "label": "Acceptance",
+        "active": 4,
+        "detail": "On this fixture the indexed query should return five rows while examining at most five documents."
+      }
+    ],
+    "task": "Capture the plan for tenant 7’s five newest paid orders. Create a compound index that supports the filter and sort, and run the same plan again.",
+    "hint": "Put tenant and status first as equalities. Use a descending seq key so the scan can stop after five matches.",
+    "solution": "db.orders.createIndex({tenant: 1, status: 1, seq: -1}, {name: \"tenant_status_seq\"})\ndb.orders.find({tenant: 7, status: \"paid\"}).sort({seq: -1}).limit(5).explain(\"executionStats\")",
+    "experiment": "Try the same query with tenant as a range instead of an equality. Predict whether the match and sort can use the same index as efficiently.",
+    "reflect": "Which fields would you compare before claiming meaningful improvement and what is the cost to writers?",
+    "question": "Why is an index on seq alone insufficient to guarantee that only five documents are examined?",
+    "choices": [
+      "The scan may encounter other tenants or statuses before reaching five matches.",
+      "MongoDB cannot scan an ascending or descending index.",
+      "The sort requires all indexes to be unique."
+    ],
+    "correct": 0,
+    "why": "A sequence-only index provides order but still filters the tenant and status after stepping through unrelated records.",
+    "seed": "db.orders.insertMany(Array.from({length: 8000}, (_, seq) => ({\n  tenant: seq % 40, status: seq % 3 === 0 ? \"paid\" : \"open\", seq\n})))",
+    "checkMongo": "db.orders.getIndexes().some(index => index.name === \"tenant_status_seq\") && db.orders.find({tenant: 7, status: \"paid\"}).sort({seq: -1}).limit(5).explain(\"executionStats\").executionStats.totalDocsExamined <= 5 && db.orders.find({tenant: 7, status: \"paid\"}).sort({seq: -1}).limit(5).toArray().map(order => order.seq).join(\",\") === \"7887,7767,7647,7527,7407\"",
+    "commands": [
+      {
+        "session": "A",
+        "code": "db.orders.find({tenant: 7, status: \"paid\"}).sort({seq: -1}).limit(5).explain(\"executionStats\")",
+        "note": "Inspect the initial work and save the examined-document count."
+      },
+      {
+        "session": "A",
+        "code": "db.orders.createIndex({tenant: 1, status: 1, seq: -1}, {name: \"tenant_status_seq\"})",
+        "note": "Index the two equality keys followed by the requested sort key."
+      },
+      {
+        "session": "A",
+        "code": "db.orders.find({tenant: 7, status: \"paid\"}).sort({seq: -1}).limit(5).explain(\"executionStats\")",
+        "note": "Compare returned rows and examined documents with the original query."
+      }
+    ]
+  },
+  {
+    "id": 7,
+    "title": "Writes stop after a quiet heartbeat",
+    "summary": "Follow a modeled primary outage through detection, promotion and client recovery.",
+    "minutes": 18,
+    "level": "Advanced",
+    "mode": "model",
+    "explain": [
+      "This scenario models a CloudNativePG primary that becomes unreachable. The operator and Kubernetes may observe recovery stages at different times. Start from the last successful write and compare connection errors, primary status and read-write endpoint changes. A promotion event establishes a role change observed by the control plane.",
+      "The example has errors at t+2 seconds, a new currentPrimary at t+9, and an application write ACK from the new address at t+12. Three healthy instances appear at t+24. The new endpoint can serve before full redundancy returns. Clients with old pooled connections may need to reconnect even after the service points at the replacement.",
+      "A timeout during commit can leave the original transaction outcome ambiguous. Retry with stable request identifiers and reconcile duplicates and lost ACKs from the application perspective. A service-level pass needs a committed write on the new path and checks that acknowledged operations survived, while the redundancy signal informs risk of another failure."
+    ],
+    "nodes": [
+      "Original primary",
+      "CNPG operator",
+      "Read-write endpoint",
+      "Client",
+      "Redundancy"
+    ],
+    "states": [
+      {
+        "label": "Last good request",
+        "active": 0,
+        "detail": "t=0. A scheduled write succeeds, followed by connection failures."
+      },
+      {
+        "label": "Observed promotion",
+        "active": 1,
+        "detail": "t+9 s. currentPrimary names a different pod."
+      },
+      {
+        "label": "Endpoint changes",
+        "active": 2,
+        "detail": "t+10 s. The service routes new connections to the replacement."
+      },
+      {
+        "label": "Client verifies",
+        "active": 3,
+        "detail": "t+12 s. The workload observes a write ACK from the new address."
+      },
+      {
+        "label": "All instances ready",
+        "active": 4,
+        "detail": "t+24 s. Cluster status indicates full readiness."
+      }
+    ],
+    "task": "Build a recovery timeline from the model and choose the best direct measurement of client write recovery. List the checks you would need before declaring acknowledged data intact.",
+    "hint": "Use separate timestamps for the first reported new primary, first observed write ACK, and full readiness. Match requests by stable IDs.",
+    "solution": "Record promotion status at 9 s, endpoint change at 10 s, client ACK observed by 12 s, and full readiness at 24 s. Client write recovery is demonstrated by the 12 s ACK from the replacement. Reconcile known client ACK IDs and digests against rows committed on the new primary, and investigate ambiguous unacknowledged requests separately.",
+    "experiment": "Move the endpoint update earlier but keep A’s old pooled connection alive. Sketch a timeline where new callers succeed while one client still fails.",
+    "reflect": "Why would an outage dashboard benefit from two independent signals for traffic health and restored redundancy?",
+    "question": "Which event directly establishes that an application write succeeded after the fault?",
+    "choices": [
+      "currentPrimary changed at 9 seconds.",
+      "The endpoint object changed at 10 seconds.",
+      "A client received a committed write ACK from the replacement at 12 seconds."
+    ],
+    "correct": 2,
+    "why": "The ACK establishes the application write path completed. The operator and endpoint signals describe prerequisite control-plane state."
+  },
+  {
+    "id": 8,
+    "title": "An order is missing after a maintenance window",
+    "summary": "Reconcile a real PostgreSQL practice table with a pre-incident recovery copy.",
+    "minutes": 18,
+    "level": "Intermediate",
+    "mode": "pg",
+    "explain": [
+      "The live practice fixture starts after the incident with one already missing order. A separate table represents a pre-incident PITR copy. On a real system, identify the destructive transaction and choose an archive replay target before its commit. A standby that follows the source also follows the committed deletion.",
+      "Compare the two snapshots by primary key and tenant. Order 102 exists only in the recovered snapshot. Order 103 exists in both, with a legitimate newer total in the active table. Restoring the full old snapshot would roll back that newer change. Use a narrowly targeted, idempotent insert of the reviewed missing row.",
+      "Inspect the returned row and verify the durable state from a fresh session. In an actual recovery, confirm tenant ownership, related rows, derived values and constraints before serving traffic. Record the chosen backup target and audit the patch so you can distinguish restored records from new writes."
+    ],
+    "nodes": [
+      "Active orders",
+      "Recovery copy",
+      "Key comparison",
+      "Targeted insert",
+      "Fresh verifier"
+    ],
+    "states": [
+      {
+        "label": "Support report",
+        "active": 0,
+        "detail": "Tenant 7 reports order 102 missing after maintenance."
+      },
+      {
+        "label": "Recovery snapshot",
+        "active": 1,
+        "detail": "The snapshot contains orders 101, 102 and 103."
+      },
+      {
+        "label": "Newer legitimate data",
+        "active": 2,
+        "detail": "Order 103 is present in both copies but its active total differs."
+      },
+      {
+        "label": "Patch scope",
+        "active": 3,
+        "detail": "Only reviewed missing keys belong in the restore transaction."
+      },
+      {
+        "label": "Acceptance",
+        "active": 4,
+        "detail": "Order 102 exists, order 103 retains its newer total, and the active table has exactly three rows."
+      }
+    ],
+    "task": "Identify the missing order and the legitimate newer value. Restore only order 102 from the recovery copy, and reconcile from the second session.",
+    "hint": "LEFT JOIN from the recovery copy to the active table on order ID. A conflicting key should leave the existing active row intact.",
+    "solution": "BEGIN;\nINSERT INTO active_orders (order_id, tenant_id, total_cents)\nSELECT order_id, tenant_id, total_cents\nFROM recovery_orders\nWHERE tenant_id = 7 AND order_id = 102\nON CONFLICT (order_id) DO NOTHING\nRETURNING order_id, tenant_id, total_cents;\nCOMMIT;",
+    "experiment": "Run the recovery insert again in the disposable fixture. Predict the returned row count and compare it with the first attempt.",
+    "reflect": "Which additional invariants would you verify before repairing an order with line items, payments, or downstream notifications?",
+    "question": "What should happen to order 103 during this patch?",
+    "choices": [
+      "Replace it with the recovered copy so every row matches the old snapshot.",
+      "Keep the newer active total and restore only the missing reviewed order.",
+      "Delete it so the recovered order can reuse its key."
+    ],
+    "correct": 1,
+    "why": "The recovery snapshot predates a legitimate correction to order 103. A narrow row repair preserves that change.",
+    "seed": "CREATE TABLE active_orders (order_id integer PRIMARY KEY, tenant_id integer NOT NULL, total_cents integer NOT NULL);\nCREATE TABLE recovery_orders (LIKE active_orders INCLUDING ALL);\nINSERT INTO active_orders VALUES (101, 7, 2500), (103, 7, 1800);\nINSERT INTO recovery_orders VALUES (101, 7, 2500), (102, 7, 4200), (103, 7, 1200);",
+    "checkSql": "SELECT count(*) = 3 AND count(*) FILTER (WHERE tenant_id = 7 AND (order_id, total_cents) IN ((101,2500), (102,4200), (103,1800))) = 3 FROM active_orders;",
+    "commands": [
+      {
+        "session": "A",
+        "code": "SELECT r.order_id, r.total_cents AS recovered_total, a.total_cents AS active_total\nFROM recovery_orders r LEFT JOIN active_orders a USING (order_id)\nORDER BY r.order_id;",
+        "note": "Distinguish missing order 102 from the newer version of order 103."
+      },
+      {
+        "session": "A",
+        "code": "BEGIN;\nINSERT INTO active_orders (order_id, tenant_id, total_cents)\nSELECT order_id, tenant_id, total_cents\nFROM recovery_orders\nWHERE tenant_id = 7 AND order_id = 102\nON CONFLICT (order_id) DO NOTHING\nRETURNING order_id, tenant_id, total_cents;\nCOMMIT;",
+        "note": "Restore the single reviewed missing key inside a transaction."
+      },
+      {
+        "session": "B",
+        "code": "SELECT * FROM active_orders ORDER BY order_id;",
+        "note": "Verify the restored record and check the newer total stayed intact."
+      }
+    ]
+  }
+]

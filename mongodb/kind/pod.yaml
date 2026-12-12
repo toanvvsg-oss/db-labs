@@ -1,0 +1,122 @@
+apiVersion: v1
+kind: Pod
+metadata:
+  name: workshop-course
+  labels:
+    app: workshop-course
+spec:
+  automountServiceAccountToken: false
+  enableServiceLinks: false
+  restartPolicy: Never
+  terminationGracePeriodSeconds: 3
+  securityContext:
+    runAsNonRoot: true
+    runAsUser: 999
+    runAsGroup: 999
+    fsGroup: 999
+    seccompProfile: {type: RuntimeDefault}
+  initContainers:
+    - name: node-runtime
+      image: node:24-trixie-slim
+      imagePullPolicy: Never
+      command: ["cp", "/usr/local/bin/node", "/runtime/node"]
+      securityContext: &locked
+        allowPrivilegeEscalation: false
+        readOnlyRootFilesystem: true
+        capabilities: {drop: ["ALL"]}
+      volumeMounts:
+        - {name: runtime, mountPath: /runtime}
+  containers:
+    - name: course
+      image: mongo:8.0
+      imagePullPolicy: Never
+      securityContext: *locked
+      command: ["/bin/bash", "/course/start.sh"]
+      env:
+        - {name: HOME, value: /tmp}
+        - {name: MONGOSH_DISABLE_TELEMETRY, value: "1"}
+      readinessProbe:
+        exec:
+          command: ["/bin/bash", "-c", "exec 3<>/dev/tcp/127.0.0.1/8710"]
+        periodSeconds: 5
+      resources:
+        requests: {cpu: 200m, memory: 512Mi}
+        limits: {cpu: "2", memory: 1536Mi, ephemeral-storage: 2Gi}
+      volumeMounts:
+        - {name: runtime, mountPath: /usr/local/bin/node, subPath: node, readOnly: true}
+        - {name: source, mountPath: /course, readOnly: true}
+        - {name: data, mountPath: /data/db}
+        - {name: temp, mountPath: /tmp}
+    - name: postgres
+      image: postgres:17.11-alpine
+      imagePullPolicy: Never
+      command: ["/bin/sh", "/pg.sh"]
+      securityContext:
+        <<: *locked
+        runAsUser: 70
+        runAsGroup: 70
+      volumeMounts:
+        - {name: source, mountPath: /pg.sh, subPath: pg.sh, readOnly: true}
+        - {name: pgdata, mountPath: /pg}
+        - {name: pgtmp, mountPath: /tmp}
+      readinessProbe:
+        exec:
+          command: ["pg_isready", "-h", "127.0.0.1", "-U", "learner", "-d", "practice"]
+        periodSeconds: 5
+      resources:
+        limits: {memory: 512Mi, cpu: "1", ephemeral-storage: 1Gi}
+    - name: redis
+      image: redis:6.2.24-alpine
+      imagePullPolicy: Never
+      securityContext: *locked
+      command: ["redis-server", "--bind", "127.0.0.1", "--save", "", "--appendonly", "no", "--maxmemory", "32mb", "--maxclients", "20", "--dir", "/tmp"]
+      readinessProbe:
+        exec:
+          command: ["redis-cli", "ping"]
+        periodSeconds: 5
+      resources:
+        limits: {memory: 96Mi, cpu: "0.5"}
+  volumes:
+    - name: pgdata
+      emptyDir: {sizeLimit: 768Mi}
+    - name: pgtmp
+      emptyDir: {sizeLimit: 32Mi}
+    - name: runtime
+      emptyDir: {sizeLimit: 256Mi}
+    - name: temp
+      emptyDir: {sizeLimit: 128Mi}
+    - name: data
+      emptyDir: {sizeLimit: 1Gi}
+    - name: source
+      configMap:
+        name: workshop-materials
+        items:
+          - {key: start.sh, path: start.sh}
+          - {key: server.js, path: app/server.js}
+          - {key: index.html, path: app/web/index.html}
+          - {key: app.js, path: app/web/app.js}
+          - {key: app.css, path: app/web/app.css}
+          - {key: postgres.json, path: postgres-cnpg/lessons/postgres.json}
+          - {key: cnpg.json, path: postgres-cnpg/lessons/cnpg.json}
+          - {key: course.js, path: mongodb/lessons/course.js}
+          - {key: lessons.json, path: mongodb/lessons/lessons.json}
+          - {key: test.js, path: mongodb/lessons/test.js}
+          - {key: figures.js, path: app/web/figures.js}
+          - {key: figures.css, path: app/web/figures.css}
+          - {key: deep-a.json, path: postgres-cnpg/lessons/deep-a.json}
+          - {key: deep-b.json, path: postgres-cnpg/lessons/deep-b.json}
+          - {key: sources.json, path: postgres-cnpg/lessons/sources.json}
+          - {key: pg.sh, path: pg.sh}
+          - {key: postgres.js, path: app/postgres.js}
+          - {key: redis.js, path: app/redis.js}
+          - {key: btree.js, path: app/web/btree.js}
+          - {key: workshop.js, path: app/web/workshop.js}
+          - {key: btree.css, path: app/web/btree.css}
+          - {key: workshop.css, path: app/web/workshop.css}
+          - {key: progress.js, path: app/web/progress.js}
+          - {key: modules.js, path: curriculum/modules.js}
+          - {key: sql.json, path: curriculum/postgres.json}
+          - {key: internals.json, path: curriculum/internals.json}
+          - {key: compare.json, path: curriculum/compare.json}
+          - {key: kafka.json, path: curriculum/kafka.json}
+          - {key: incidents.json, path: curriculum/incidents.json}

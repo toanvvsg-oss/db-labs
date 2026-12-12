@@ -386,8 +386,8 @@ def cmd_redpanda_copy(args: argparse.Namespace) -> int:
             {
                 "rows": total_rows,
                 "batches": batches,
-                "e2e_sec": round(t_total, 3),
-                "e2e_rate": round(total_rows / t_total, 1),
+                "consumer_sec": round(t_total, 3),
+                "consumer_rate": round(total_rows / t_total, 1),
                 "db_copy_sec": round(db_copy_sec, 3),
                 "db_copy_rate": round(total_rows / db_copy_sec, 1),
             }

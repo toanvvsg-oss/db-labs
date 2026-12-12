@@ -1,0 +1,388 @@
+[
+  {
+    "id": 1,
+    "minutes": 20,
+    "sections": [
+      {
+        "title": "Separate the request, database role and client route",
+        "body": [
+          "CloudNativePG exposes a stable read-write service and reconciles which database instance backs it. A planned switchover asks the operator to move the primary role to a selected standby. Granting the request, promoting an instance and accepting a new client transaction happen at different points.",
+          "The script selects the first pod labeled as a replica after waiting for Cluster Ready. It refuses to proceed if no target is available and verifies that the newly reported primary equals the requested target. A different primary may indicate another event or a stale candidate selection. Inspect the operator’s status before interpreting that as the requested handoff."
+        ],
+        "code": "# Status fields discussed in the script. Illustrative state:\nstatus:\n  currentPrimary: pg-lab-1\n  targetPrimary: pg-lab-2",
+        "caption": "A target is a requested state; currentPrimary is the operator’s reported state."
+      },
+      {
+        "title": "Read the workload line as an experiment design",
+        "body": [
+          "The helper takes the target table, worker count, payload repeat count, client log prefix and sleep interval. This exercise uses one worker, a 32-byte generated payload and a 0.15-second delay plus database and connection overhead. This is a paced continuity probe.",
+          "Each attempt runs a fresh psql command through the writer pod. A new connection can find an updated endpoint after promotion, whereas a long-lived application may need its pool to detect and replace a broken connection. The script’s per-attempt statement and connection limits also affect how quickly it observes recovery.",
+          "The pre-fault positive ACK count establishes that this workload was actually working. If it fails, separate pod readiness from application readiness by looking for connection, authentication, table-access or synchronous replication problems. Inspect the read-write service endpoint and the client’s target."
+        ],
+        "code": "# Actual arguments, excerpted for study.\nstart_checksum_writers \"switchover_test\" 1 1 \"sw\" \"0.15\"\npre_acked=\"$(count_acked_writers \"sw\")\"\nrequire_positive_count \"${pre_acked}\" \"switchover before fault\"",
+        "caption": "The sample count must be positive before the lab requests a switchover."
+      },
+      {
+        "title": "Read the reported switch first, then the ACK",
+        "body": [
+          "The current script timestamps the request on the host before changing targetPrimary. The observer polls until currentPrimary differs from the old primary, then checks it equals the selected standby. The next helper searches the client log for an ACK whose server IP matches the promoted pod. This distinguishes a successful write on the new server from residual activity on the old one.",
+          "Because the script checks role first and ACK second, the ACK might already exist when it looks. The two elapsed observations are upper bounds relative to request start and include polling overhead. Finally, the script separately waits for the Cluster Ready condition.",
+          "The report’s two historical observations were 3.13 and 3.15 seconds. The old report’s timing should not be read as a precise application outage under the current instrumentation. Compare both service and session behavior if you plan to generalize from this workload."
+        ],
+        "code": "# Actual post-request observers, shown without the mutation.\nchange=\"$(wait_for_primary_change \"${DEFAULT_CLUSTER}\" \"${initial_primary}\" \"${DEFAULT_NS}\" 120 \"${t_start}\")\"\nclient_sec=\"$(wait_for_writer_ack \"sw\" \"${new_primary}\" \"${t_start}\")\"",
+        "caption": "The role observer and write observer share a host-side starting timestamp."
+      },
+      {
+        "title": "Reconcile the two historical runs",
+        "body": [
+          "Run 1 lists sequences 1 through 21 on the old server and 31 through 38 on the new server. That is 21 + 8 = 29 rows, with nine sequence positions in the gap. Run 2 lists 1 through 22 and 31 through 36, yielding 22 + 6 = 28 rows and eight positions in the gap.",
+          "The worker increments seq after every attempt, including failed attempts. The successful sets happened to align with the reported gaps, and every recorded ACK matched a recovered key. The key includes worker ID, sequence number and stored digest. An independent digest check verifies payload consistency. A count alone could hide one absent ACK and one extra committed row.",
+          "If the status changes but writes do not resume, check the service endpoint, client credentials and SyncRep waits on the new primary. If writes resume but keys are absent, trace the precise ACK identity and checksum before reaching a durability conclusion."
+        ],
+        "code": "-- Read-only inspection on the recovered lab primary.\nSELECT host(server_addr) AS inserted_at_server,\n       count(*) AS rows, min(seq) AS first_attempt, max(seq) AS last_attempt\nFROM switchover_test\nGROUP BY server_addr;",
+        "caption": "The insertion-server default survives replication, so the rows show where writes originally ran."
+      }
+    ],
+    "exercise": {
+      "prompt": "Turn the first historical run into a two-line handoff report. State the durable result and the client-visible interruption evidence. Explain why counting the gap alone is insufficient.",
+      "hint": "Count each inclusive sequence range. ACK membership and attempt numbering answer different questions.",
+      "solution": "Rows 1–21 and 31–38 total 29, and all 29 recorded ACKs survived. Nine attempt slots were absent during the handoff, consistent with the nine unsuccessful attempts reported. A sequence gap does not identify which changes the client acknowledged, so the durability statement comes from matching the ACK keys and payloads."
+    },
+    "checks": [
+      {
+        "question": "After a handoff, the recovered row count equals the recorded ACK count. What additional check prevents a false pass?",
+        "choices": [
+          "Verify the first and last sequence numbers.",
+          "Confirm that Cluster Ready is true.",
+          "Compare each acknowledged key and digest against the recovered rows."
+        ],
+        "correct": 2,
+        "why": "An extra row can hide a missing acknowledged row in the count. Key-level comparison detects the substitution."
+      },
+      {
+        "question": "The new primary is reported immediately, but the writer logs no ACK from its IP. What is the most useful next check?",
+        "choices": [
+          "Trace service endpoints, client connection errors, and synchronous commit waits on the new primary.",
+          "Assume the writer’s successful ACK came from the previous primary and declare recovery.",
+          "Set a different target even though the chosen server was promoted."
+        ],
+        "correct": 0,
+        "why": "The role result is already observed. These checks trace the unmet client operation through service routing, connection establishment and commit."
+      }
+    ]
+  },
+  {
+    "id": 2,
+    "minutes": 22,
+    "sections": [
+      {
+        "title": "Understand the fault this test actually induces",
+        "body": [
+          "The script force-deletes the primary pod with zero grace period while eight checksummed workers write, or the count set by WORKERS. It sends the deletion through the Kubernetes API. A network partition, a hard node outage and storage loss produce different health signals and recovery paths, so compare this result with like faults.",
+          "The fault is abrupt from the client’s perspective. The operator promotes an available standby, redirects the read-write service and restores redundancy. The report says the old instance returned after pg_rewind, which can reconcile a former primary’s divergent history with the new primary when rewind prerequisites are available."
+        ],
+        "code": "WORKERS=\"${WORKERS:-8}\"\n# Workload arguments from the script, for study.\nstart_checksum_writers \"hard_failover_test\" \"${WORKERS}\" 1 \"hard\" \"0\"",
+        "caption": "Eight independent workers generate 32-byte payloads by default and attempt their next write without a deliberate pause."
+      },
+      {
+        "title": "Put the historical clocks on a timeline",
+        "body": [
+          "The sample before the fault reported 728 ACKs. The historical report records 2.17 seconds to the status-observed promotion, a 2.75-second write gap and 12.44 seconds to full three-member readiness. These clocks describe operator visibility, application interruption and restored redundancy respectively.",
+          "The current script measures from before the delete request. One elapsed observation ends when currentPrimary changes and a separate one when any workload ACK appears from the new pod’s IP. The status is polled before the ACK search, so the reported order does not establish the exact order of events in real time. Recovering a client’s outage interval requires known-good writes on both ends and consistent timestamps.",
+          "The current final Ready timestamp is taken after integrity verification and a condition wait. It marks when the script observed the Cluster Ready condition, which might have become true while verification was in progress."
+        ],
+        "code": "# Script excerpt after the fault.\nchange=\"$(wait_for_primary_change \"${DEFAULT_CLUSTER}\" \"${initial_primary}\" \"${DEFAULT_NS}\" 120 \"${t_kill}\")\"\nclient_sec=\"$(wait_for_writer_ack \"hard\" \"${new_primary}\" \"${t_kill}\")\"",
+        "caption": "The reporting clocks share the fault-request timestamp. The ACK log’s server IP distinguishes old and new writers."
+      },
+      {
+        "title": "Account for the extra persisted write",
+        "body": [
+          "The report counts 1,088 client ACKs and 1,089 persisted rows, split 764 on the old primary and 325 on the new one. The full key comparison found zero missing ACKs. One persisted key had no matching client log entry. The reported explanation is that a commit survived just before the client connection broke; the set comparison alone identifies an ambiguous outcome.",
+          "An error at the client cannot tell you whether a commit crossed the durability boundary. For a real business operation, generate the operation ID before the first attempt. A retry can use the same ID backed by a unique key, and check that any previously stored operation has the intended payload.",
+          "The benchmark increments its attempted sequence after both success and error. Its error lines show that attempts failed at the client, and the persisted rows and ACK comparison describe which outcomes were durable and recorded. The benchmark does not retry the same business operation."
+        ],
+        "code": "-- Illustrative reconciliation. Expect key 3 as database-only.\nWITH ack(id) AS (VALUES (1), (2)),\n     disk(id) AS (VALUES (1), (2), (3))\nSELECT id FROM disk\nEXCEPT\nSELECT id FROM ack;",
+        "caption": "The reverse difference, ACK minus database, is the test for missing acknowledged writes."
+      },
+      {
+        "title": "Diagnose which stage has stalled",
+        "body": [
+          "If no new primary appears, inspect the Cluster status, eligible standby readiness and recent operator events. If a primary appears but the ACK observer times out, inspect whether the service selects the new pod, whether fresh connections reach it and whether writes stall waiting for replication.",
+          "If ACKs recover and the full cluster does not, investigate the missing member’s startup and rewind or restore progress. Continued application writes do not establish that the original failure tolerance has been restored.",
+          "Each run needs positive pre-fault and final ACK counts. The verifier checks worker_id, seq and payload digest on the new primary and independently verifies the stored payload. A healthy pod count alone cannot prove either durability or reconnect behavior."
+        ],
+        "code": "SELECT application_name, state, sync_state,\n       pg_wal_lsn_diff(sent_lsn, replay_lsn) AS unapplied_sent_bytes\nFROM pg_stat_replication;",
+        "caption": "The inspection shows connected replicas and a progress gap. It cannot establish how long a disconnected or absent replica was behind."
+      }
+    ],
+    "exercise": {
+      "prompt": "Write an incident summary for the 1,088 ACKs and 1,089 rows. State what the clocks measure and how to handle a retry if the application cannot determine whether its original write committed.",
+      "hint": "Read both sides of the set comparison and keep promotion separate from full healing.",
+      "solution": "The report observed promotion at 2.17 seconds, a client write gap of 2.75 seconds and full readiness at 12.44 seconds. All 1,088 recorded ACK identities persisted and one additional database row lacked an ACK. Retry with the same unique operation ID and verify that any stored result matches the original intent."
+    },
+    "checks": [
+      {
+        "question": "A fresh client can write to the promoted primary while one replica is still being restored. Which milestone is directly confirmed?",
+        "choices": [
+          "The cluster has regained all three Ready instances.",
+          "Every long-lived client has recovered.",
+          "The new primary is accepting writes through that client’s connection path."
+        ],
+        "correct": 2,
+        "why": "Successful writes prove this client path works. Cluster redundancy and other clients can recover later."
+      },
+      {
+        "question": "Suppose one client ACK key is missing and a different, unacknowledged key is present. How do the checks report this?",
+        "choices": [
+          "The same total count makes the run pass.",
+          "ACK minus database contains one row, so the integrity check fails.",
+          "Database minus ACK is empty because the totals match."
+        ],
+        "correct": 1,
+        "why": "The differences are computed by identity and digest. A replacement key does not satisfy an earlier acknowledgment."
+      }
+    ]
+  },
+  {
+    "id": 3,
+    "minutes": 22,
+    "sections": [
+      {
+        "title": "Read each pgbench flag as a control",
+        "body": [
+          "The script probes the accounts table in the writer pod and initializes a scale-10 dataset if the probe fails. In pgbench’s default initialization, scale 10 means 1,000,000 accounts, 10 branches and 100 tellers. A failed probe can also come from authentication, permission or connectivity problems. The output is suppressed, so inspect the underlying error before interpreting it as an absent table.",
+          "The sweep uses 8, 16, 32 and 64 clients. Each client issues transactions sequentially over its database connection. The eight worker threads coordinate those clients. Every step runs for ten seconds. The timing and workload are held constant while concurrency changes.",
+          "The default target is the read-write service, and the optional first script argument is the pgbench target. The initial probe still uses the writer’s default environment, so a different benchmark endpoint needs its schema validated independently if it does not lead to the same database."
+        ],
+        "code": "# Actual sweep parameters, excerpted for study.\nPGHOST_TARGET=\"${1:-pg-lab-rw}\"\nfor clients in 8 16 32 64; do\n  # Executed inside the writer pod:\n  PGHOST=\"${PGHOST_TARGET}\" pgbench -c \"${clients}\" -j 8 -T 10\ndone",
+        "caption": "Each step changes client concurrency, while startup conditions may still vary between steps."
+      },
+      {
+        "title": "Trace why the default workload contends",
+        "body": [
+          "The built-in TPC-B-like transaction updates an account, reads the account balance, updates one teller and one branch and inserts a history row before committing. Locks for the updates can remain held until transaction end.",
+          "One million accounts spreads account updates across many rows, but only ten branch rows share the write load. A branch-row wait can dominate under contention. Synchronous commit can extend the time a transaction holds locks while the primary waits for a standby flush. These mechanisms can coexist with CPU, I/O and client-side limits.",
+          "The script captures TPS, transaction counts and mean latency. It samples replication progress only at the end of the sweep. Those values are enough to recognize saturation in the observed workload, while identifying a bottleneck requires measurements taken during each step."
+        ],
+        "code": "SELECT wait_event_type, wait_event, count(*) AS active_sessions\nFROM pg_stat_activity\nWHERE datname = 'app' AND state = 'active'\nGROUP BY wait_event_type, wait_event\nORDER BY active_sessions DESC;",
+        "caption": "Repeat the read-only query during each sweep window to see how observed waits shift. A null wait type can indicate an active backend without a reported wait."
+      },
+      {
+        "title": "Calculate the marginal cost of each step",
+        "body": [
+          "The report shows 1,011.0, 1,022.8, 1,094.3 and 1,115.3 TPS. Mean latency rose from 7.91 to 15.64, 29.24 and 57.38 ms, with zero reported failed transactions. Doubling 32 to 64 clients bought only 21 TPS (1.9%) while mean latency grew by 28.14 ms (96%).",
+          "For this closed-loop workload, TPS × mean latency in seconds approximates the number of transactions in progress during steady state. At 64 clients, 1,115.3 × 0.05738 ≈ 64.0. The example reproduces the calculation across all four sweep points.",
+          "Treat the measurements as one sample from the stated workload and topology. Ten seconds can miss checkpoints, noisy neighbors and intermittent stalls. Average latency cannot describe the slowest one percent. Collect percentiles and repeat the step order before using the chart to make a capacity decision."
+        ],
+        "code": "WITH runs(clients, tps, mean_ms) AS (\n  VALUES (8, 1011.0, 7.91), (16, 1022.8, 15.64),\n         (32, 1094.3, 29.24), (64, 1115.3, 57.38)\n)\nSELECT clients, tps, mean_ms,\n       round(tps * mean_ms / 1000, 2) AS implied_in_progress\nFROM runs\nORDER BY clients;",
+        "caption": "Historical results from the switchover report. Expect the implied numbers to be close to the concurrent client counts."
+      },
+      {
+        "title": "Design a follow-up that separates pool size from tuning",
+        "body": [
+          "The report’s second experiment changed PostgreSQL settings and introduced a PgBouncer transaction pool. At 64 clients, the before/after comparison moved from 1,096.05 TPS and 58.39 ms average to 913.86 TPS and 70.03 ms. At 200 clients the tuned, pooled run completed 22,882 transactions with zero reported failed transactions and about 930 TPS.",
+          "The pool bounded backend growth under a much larger frontend load. It also added a hop and can add queueing. The old direct test hit a connection limit at 80 clients, and the current committed manifest uses max_connections = 200. Since tuning and the pool changed together, the historical comparison cannot attribute the entire difference to pooling.",
+          "To study the pool itself, compare direct and pooled paths with one PostgreSQL configuration, one dataset and a fixed workload. Sample frontend clients, backend count, pool queue, lock and SyncRep waits, storage latency and failures. Run repeated intervals long enough to observe checkpoint behavior."
+        ],
+        "code": "SELECT state, count(*) AS app_backends\nFROM pg_stat_activity\nWHERE datname = 'app' AND backend_type = 'client backend'\n  AND pid <> pg_backend_pid()\nGROUP BY state\nORDER BY state;",
+        "caption": "Count server-side application backends. Pair with pool metrics to see whether queues moved from PostgreSQL to the pool."
+      }
+    ],
+    "exercise": {
+      "prompt": "The application requires average latency under 30 ms. Choose a reported concurrency level that maximizes TPS while meeting that target. Then propose one test to distinguish branch contention from synchronous replication delay.",
+      "hint": "Compare the 29.24 and 57.38 ms points. Look for simultaneous measurements that distinguish PostgreSQL wait classes and replica progress.",
+      "solution": "The historical 32-client step produced 1,094.3 TPS at 29.24 ms average. The 64-client point adds just 21 TPS and misses the target. Repeat controlled runs while sampling locks and SyncRep waits during each step, and retain the replica flush time series. Vary branch-hotspot intensity in a separate matched run while holding replication configuration constant."
+    },
+    "checks": [
+      {
+        "question": "The 64-client run finishes 21 more TPS than the 32-client run, with mean latency nearly twice as high. Which inference is best supported?",
+        "choices": [
+          "Doubling clients nearly doubled throughput.",
+          "This workload was near a throughput ceiling within the tested range.",
+          "Disk flush was conclusively the only limiting resource."
+        ],
+        "correct": 1,
+        "why": "The throughput gain was about 1.9% as latency nearly doubled. The sweep alone does not identify a single resource bottleneck."
+      },
+      {
+        "question": "Why does the report’s post-sweep 0-byte replication lag fail to rule out synchronous replication waits during the test?",
+        "choices": [
+          "Standbys necessarily stopped receiving WAL during every step.",
+          "A zero replay gap proves PostgreSQL ran in asynchronous mode.",
+          "The snapshot was taken after the run; replicas can catch up after prior waits, and commit waits on a flush milestone rather than instantaneous replay distance."
+        ],
+        "correct": 2,
+        "why": "The end-of-run snapshot misses transients. Track synchronization and replica flush while the workload is active."
+      }
+    ]
+  },
+  {
+    "id": 4,
+    "minutes": 30,
+    "sections": [
+      {
+        "title": "Follow a write from the client to the standby",
+        "body": [
+          "PostgreSQL changes table and index pages in memory. It records enough information in write-ahead log (WAL) to redo the changes. WAL must reach durable storage before the corresponding dirty data pages. With synchronous_commit = on, PostgreSQL can acknowledge a commit after the relevant WAL is durable without flushing every changed table page.",
+          "The current lab manifest requests three database instances and synchronous ANY 1. With synchronous_commit = on, the primary waits for its local WAL flush and a flush acknowledgment from any one eligible standby. A second standby may lag, and even the acknowledging standby can have durable WAL it has yet to replay. This matters when a different replica is considered for promotion or when routing reads to a standby.",
+          "During crash recovery PostgreSQL uses durable WAL to reconstruct state from the last checkpoint. During replication, receive, write, flush and replay progress can advance at different speeds. Compare positions on the same WAL history and record the server role and timeline around a promotion. Position differences after a fork cannot recover activity on the discarded history."
+        ],
+        "code": "# Excerpt from pg-cluster.yaml\nsynchronous:\n  method: any\n  number: 1\n\n-- Read-only session settings on the lab primary:\nSHOW synchronous_commit;\nSHOW synchronous_standby_names;",
+        "caption": "The manifest requests a quorum. The SQL shows the runtime settings from a session on the primary."
+      },
+      {
+        "title": "Read the two workloads separately",
+        "body": [
+          "The first process is pgbench’s default write workload with 24 concurrent client sessions, eight client-side worker threads and a 20-second planned duration. Its output goes to /tmp/pgbench_storm.out and the script saves the process ID for cleanup. The initialization check creates a scale-10 pgbench schema only when its account probe fails. A connection or permission problem can also make that probe fail, so diagnose errors before treating the schema as missing.",
+          "The second helper call starts 16 independent shell workers. Each attempt launches psql, constructs a 32-character hexadecimal MD5 string and repeats it 128 times. At one byte per ASCII character that is 4,096 payload bytes per successful row. Each worker increments its own sequence after every attempt and uses a client log prefix of wal. The final zero means no deliberate delay between attempts.",
+          "Forty is the planned concurrency while both workloads overlap. Individual attempts, connection setup, process failures and the pgbench time limit can change how many are active at the fault. The integrity check applies to the 16 checksummed workers; pgbench supplies background pressure and requires separate evidence to reconcile its transactions."
+        ],
+        "code": "# Excerpts showing workload arguments, for study.\npgbench -c 24 -j 8 -T 20\nstart_checksum_writers \"heavy_wal_test\" 16 128 \"wal\" \"0\"\n\n-- Equivalent payload sizing with an illustrative seed.\nSELECT octet_length(repeat(md5('example-seed'), 128)) AS payload_bytes;",
+        "caption": "The first line spreads 24 clients over eight threads. In the second line, 16 is the worker count and 128 is the repeat count."
+      },
+      {
+        "title": "Read the fault timeline and its clocks",
+        "body": [
+          "The script records the starting LSN after initializing the checksummed table, before either workload starts. It starts both workloads, waits six seconds and samples the ACK logs. The historical run logged 829 ACKs at this point. The current script requires this pre-fault count to be positive before proceeding.",
+          "In the historical run pg-lab-2 was the old primary and pg-lab-1 took over. The report gives 17.62 seconds for the status-observed promotion, a 16.36-second gap between writes and 28.97 seconds for all three instances to return to Ready. The gap, the role-change delay and full cluster healing use different endpoints. Historical figures describe the recorded run and are not the timing fields emitted by a new run.",
+          "The current script records t_kill before requesting pod deletion. The role check waits for a changed, nonempty Cluster.status.currentPrimary. The ACK helper then resolves the new pod’s IP and looks for an ACK from that server. Both report elapsed host observation time from t_kill. A 500 ms polling interval and API/exec timing make these observation times approximate. The ACK might already exist when the helper first checks.",
+          "After seeing a post-promotion ACK, the script keeps the checksummed workload going for another five seconds, stops the workloads and records the new primary’s current WAL position. It reconciles the full ACK log before waiting for the Cluster Ready condition. Time to an operator status change, client write availability and restored redundancy answer separate operational questions."
+        ],
+        "code": "# Evidence collection after the fault, excerpted from lab 04.\nchange=\"$(wait_for_primary_change \"${DEFAULT_CLUSTER}\" \"${initial_primary}\" \"${DEFAULT_NS}\" 180 \"${t_kill}\")\"\nIFS='|' read -r new_primary primary_change_sec <<< \"${change}\"\nclient_sec=\"$(wait_for_writer_ack \"wal\" \"${new_primary}\" \"${t_kill}\")\"",
+        "caption": "The first helper returns a pod name and elapsed time. The second looks for a successful test write from the promoted pod."
+      },
+      {
+        "title": "Calculate the WAL span without mistaking it for replay lag",
+        "body": [
+          "An LSN names a byte position in WAL. PostgreSQL renders it in hex as two parts separated by a slash. Use pg_wal_lsn_diff for subtraction, then divide bytes by 1,048,576 to express MiB. The sample positions differ by 15,407,384 bytes, or 14.69 MiB after rounding.",
+          "The 1,317 surviving checksummed rows contain 5,394,432 bytes of logical payload, about 5.14 MiB. That figure covers one column in one table. The WAL span measured across the script includes the pgbench workload and other logged activity. Table and index changes, commit records, full-page images and compression can change the relation between data size and generated WAL.",
+          "The old primary supplies the start position and the new primary supplies the end position. Treat their difference as the sampled span along the surviving WAL history for this lab. It does not count bytes on any abandoned branch, isolate bytes written between failure and promotion, or measure outstanding WAL on the candidate at the moment of failure."
+        ],
+        "code": "WITH samples AS (\n  SELECT pg_wal_lsn_diff('0/1D05D668', '0/1C1ABD50') AS wal_bytes,\n         1317 * 4096 AS payload_bytes\n)\nSELECT wal_bytes, round(wal_bytes / 1048576.0, 2) AS wal_mib,\n       payload_bytes, round(payload_bytes / 1048576.0, 2) AS payload_mib\nFROM samples;",
+        "caption": "Historical LSNs and row count from the report. The second quantity is logical payload."
+      },
+      {
+        "title": "Reconcile the ACK log with the recovered rows",
+        "body": [
+          "An ACK record is emitted when psql succeeds and returns a row. It contains worker_id, seq, payload_md5, server IP and a client log timestamp. The verifier keeps the first three fields, sorts the client and database lists in the C locale and counts client keys absent from the recovered database. It separately recomputes md5(payload) to catch a row whose data disagrees with its stored digest. A positive ACK count prevents a vacuous pass.",
+          "The report gives 973 rows originally inserted on pg-lab-2 and 344 on pg-lab-1, totaling 1,317. The early sample of 829 was taken before the fault request. The additional 144 old-primary rows are a difference between a pre-fault client-log snapshot and a final grouping by server of insertion. Writes can continue after the sample, and commit, ACK and log collection are distinct events. The aggregate counts cannot locate individual transactions in that interval.",
+          "The report’s 1,317 recorded ACKed rows, zero missing keys and zero checksum errors establish preservation for this test set. Persisted rows without a recorded ACK are reported separately if present. They may follow a committed transaction whose client connection dropped, or an ACK log that missed an otherwise successful write. They do not count as lost ACKs."
+        ],
+        "code": "SELECT host(server_addr) AS origin_server, count(*) AS rows,\n       count(*) FILTER (WHERE payload_md5 <> md5(payload)) AS bad_payloads\nFROM heavy_wal_test\nGROUP BY server_addr;",
+        "caption": "Read-only summary of recovered rows grouped by the server that inserted them. The actual verifier also compares every ACKed key."
+      },
+      {
+        "title": "Test the replay-delay hypothesis",
+        "body": [
+          "The light run reported a 2.17-second promotion observation and this heavy run reported 17.62 seconds, about 8.1 times longer. The report attributes some of the delay to WAL replay. The timed observations and WAL span are consistent with replay pressure, but do not isolate it from pod deletion and failure detection, operator reconciliation, candidate startup, service endpoint changes or client retry timing.",
+          "Capture a timestamped series of sent, write, flush and replay LSNs for every candidate before the fault. A large flush-minus-replay gap supports a replay backlog. A large send-minus-write gap points earlier in the stream, while write-minus-flush separates received writes from durable replica progress. Sampling only after recovery can hide the peak backlog, and disconnected replicas can disappear from pg_stat_replication or have null positions.",
+          "Compare the last pre-fault sample with pod and operator events, the promotion observation and the first ACK from the new primary. If promotion is observed but no ACK follows, check read-write service endpoints, client reconnect behavior and SyncRep waits on the new primary. Repeat matched runs with one variable changed at a time, and keep integrity and recovery timings as distinct outcomes."
+        ],
+        "code": "SELECT application_name, state, sync_state,\n       pg_wal_lsn_diff(sent_lsn, write_lsn)   AS send_to_write_bytes,\n       pg_wal_lsn_diff(write_lsn, flush_lsn)  AS write_to_flush_bytes,\n       pg_wal_lsn_diff(flush_lsn, replay_lsn) AS flush_to_replay_bytes\nFROM pg_stat_replication\nORDER BY application_name;",
+        "caption": "Sample on the current primary while replicas are connected. Save repeated, timestamped snapshots to investigate a timing explanation."
+      }
+    ],
+    "exercise": {
+      "prompt": "Build a short incident note from the historical run. Compute the WAL span in bytes and MiB, logical payload size, and the difference between the final old-primary count and the early ACK sample. Write a sentence about durability, then identify what you would need to attribute 17.62 seconds to replay.",
+      "hint": "Use 4,096 bytes per payload. The ACK snapshot and role timer occur at different points. Look for a sampled flush-minus-replay gap rather than the total WAL span.",
+      "solution": "15,407,384 WAL bytes is 14.69 MiB. The 1,317 rows account for 5,394,432 payload bytes, about 5.14 MiB. The old-primary group exceeds the early ACK sample by 144. All 1,317 recorded ACK keys survived with no detected payload mismatch. To quantify a replay contribution, collect candidate LSNs near the fault and compare their timestamps with detection, promotion and successful client writes."
+    },
+    "checks": [
+      {
+        "question": "A standby’s flush position leads its replay position by 8 MiB immediately before induction of the fault. Which conclusion follows?",
+        "choices": [
+          "Those 8 MiB are durable on that standby and have yet to be applied.",
+          "The old primary generated only 8 MiB of WAL during the workload.",
+          "Exactly 8 MiB of acknowledged application payload will be lost.",
+          "ANY 1 must have waited for the standby to replay those bytes."
+        ],
+        "correct": 0,
+        "why": "The difference is between durable and applied log positions on one replica. It identifies unapplied WAL at that instant, without establishing which commits used that replica’s ACK."
+      },
+      {
+        "question": "The current script prints a changed primary at 9 seconds and a new-primary ACK observed at 11 seconds. What can you infer?",
+        "choices": [
+          "Client writes were unavailable for exactly 11 seconds.",
+          "The new primary had client-confirmed writes by the 11-second observation; the two polls do not isolate an exact delay between role change and write resumption.",
+          "The previous primary lost exactly 2 seconds of committed WAL.",
+          "All three instances were Ready by 11 seconds."
+        ],
+        "correct": 1,
+        "why": "Timing starts before the fault request. API status and a client-log scan independently bound the milestones; the Ready wait measures a third event."
+      }
+    ]
+  },
+  {
+    "id": 5,
+    "minutes": 22,
+    "sections": [
+      {
+        "title": "Define which quorum is being tested",
+        "body": [
+          "With three PostgreSQL instances, there is one primary and two standbys in the steady state. ANY 1 requests acknowledgment from one eligible standby for the synchronous commit path. The relevant count is eligible, responding standbys at commit time, rather than a raw pod count or the total number of Kubernetes members.",
+          "Under synchronous_commit = on, a normal transaction waits for its commit WAL to flush locally and for one eligible standby to report a flush through that commit. A standby can acknowledge a flush while it still has replay work pending. The test reports availability with quorum retained through one standby, then a wait after losing both.",
+          "The manifest alone cannot guarantee how a particular session or a changed controller policy behaves under degradation. Record the current primary and the effective session setting and standby names around each phase. A connection with a different synchronous commit policy has different durability semantics."
+        ],
+        "code": "-- Inspect actual session and standby settings on the lab primary.\nSHOW synchronous_commit;\nSHOW synchronous_standby_names;\nSELECT application_name, state, sync_state, flush_lsn, replay_lsn\nFROM pg_stat_replication\nORDER BY application_name;",
+        "caption": "An empty connected-standby view, a different setting, or a standby with a stalled flush requires further investigation."
+      },
+      {
+        "title": "Read the one-standby phase",
+        "body": [
+          "The script resolves the primary and two replica names. After the one-standby fault it runs a single psql operation with a three-second statement timeout and inserts a labeled test row. It stops on errors and then waits for the cluster to be Ready before moving to phase two.",
+          "The report recorded 137 ms for the phase-one client invocation. This includes connection and command overhead; it does not isolate the remaining replica’s flush latency. A surviving standby may already cover the required WAL. If the removed pod returns rapidly, the timing alone cannot identify which standby acknowledged the test commit.",
+          "If the phase-one client times out, inspect the still-running standby’s streaming and flush progress. Also distinguish the app probe reaching the primary from the primary being able to acknowledge the write. API pod status and a PostgreSQL streaming connection measure different things."
+        ],
+        "code": "-- Read-only verification of the quorum_test workload labels.\nSELECT phase, count(*) AS rows\nFROM quorum_test\nGROUP BY phase\nORDER BY phase;",
+        "caption": "The phase labels identify the intended writes. Their final presence does not identify the exact standby that acknowledged them."
+      },
+      {
+        "title": "Read the two-standby phase and the SyncRep snapshot",
+        "body": [
+          "The script removes both standbys and starts the second INSERT in a background psql process. PGCONNECT_TIMEOUT is 15 seconds for establishing the client connection. It does not bound the time spent waiting for a replication acknowledgment once connected. That phase does not set a PostgreSQL statement timeout.",
+          "After 1.5 seconds the script looks for active app sessions in pg_stat_activity on the original primary. The report captured wait_event_type = IPC and wait_event = SyncRep. This means the backend was waiting for synchronous replication progress at the sample. The background command finished after a standby returned, and the historical report put the observed client stall at roughly 2.17 seconds.",
+          "If a standby returns before the snapshot, no SyncRep row may be visible. A missing wait row is therefore ambiguous unless you sampled repeatedly. If the session never finishes, inspect effective quorum and replica reconnect progress and use a bounded observation window when designing repetitions."
+        ],
+        "code": "-- Read-only inspection corresponding to the script's activity snapshot.\nSELECT pid, state, wait_event_type, wait_event, left(query, 55) AS query\nFROM pg_stat_activity\nWHERE datname = 'app' AND state = 'active';",
+        "caption": "Match the PID and query to the background INSERT. Separate a server-side wait from a client that has not connected."
+      },
+      {
+        "title": "Separate durability policy from failure recovery",
+        "body": [
+          "This experiment loses standbys while keeping the primary available. Ordinary reads can still succeed while a writer waits for quorum. A primary failure would additionally exercise promotion and service routing. In a deployment, losing one shared host or availability zone can take more than one PostgreSQL instance down at the same time.",
+          "The current script prints PASS after the background command exits successfully, the cluster is Ready and the labeled rows have been displayed. The diagnostic snapshot is displayed rather than asserted. A quick recovery can therefore produce a passing script without catching SyncRep in the single sample.",
+          "For stronger evidence, record replica connection and flush progress, session wait transitions and first successful client completion on a shared timeline. Tie a known operation ID to that client attempt and read the labeled outcome after reconnecting. If the client disconnects during a commit wait, handle the result as ambiguous until verified."
+        ],
+        "code": "SELECT phase, count(*) AS surviving_rows\nFROM quorum_test\nWHERE phase IN ('1-standby-down', '2-standbys-down-unblocked')\nGROUP BY phase;",
+        "caption": "Verify the two phase outcomes after the test without introducing workload changes."
+      }
+    ],
+    "exercise": {
+      "prompt": "Given a client connection established during phase two, an IPC/SyncRep sample at 1.5 seconds, and a successful command shortly after one standby rejoins, describe what the experiment directly establishes. Then identify one result that still needs better instrumentation.",
+      "hint": "A connection timeout stops connection establishment. The wait sample and the final client outcome are separate pieces of evidence.",
+      "solution": "The connected writer was waiting on synchronous replication at the instant sampled and eventually completed successfully. An eligible standby’s return is consistent with the wait releasing. Polling replica and session states together would show how long that wait lasted, which standby caught up, and when the required flush was reported."
+    },
+    "checks": [
+      {
+        "question": "Why can the two-standby phase wait longer than PGCONNECT_TIMEOUT=15?",
+        "choices": [
+          "The timeout is for connection setup; a connected session awaiting SyncRep has already passed that stage.",
+          "The timeout limits Kubernetes node recovery rather than the database session.",
+          "The timeout applies only when PostgreSQL sees two synchronous replica connections."
+        ],
+        "correct": 0,
+        "why": "The client can connect successfully and then wait in the server. Bounding connection startup does not bound commit completion."
+      },
+      {
+        "question": "A repeat run shows both phase rows present but no SyncRep in its single activity sample. What experiment change best tests whether the wait occurred?",
+        "choices": [
+          "Use the final total row count to infer the maximum wait.",
+          "Replace the phase-two write with an ordinary read.",
+          "Sample the identified writer’s wait and replica flush positions repeatedly from before the fault to completion."
+        ],
+        "correct": 2,
+        "why": "A short wait can clear before the one-shot sample. Polling the relevant session and standbys gives a better timeline without assuming the wait from final success."
+      }
+    ]
+  }
+]

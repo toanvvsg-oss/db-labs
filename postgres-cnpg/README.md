@@ -4,6 +4,13 @@ End-to-end HA, PITR, Chaos, High-Throughput Write Scaling, and Multi-Shard vs Di
 
 ---
 
+## Study in the browser
+
+From the repository root, use `./lab up` and open [PostgreSQL Fundamentals](http://127.0.0.1:8710/#postgres)
+or [CloudNativePG](http://127.0.0.1:8710/#cnpg). The ten CloudNativePG
+guide numbers match the scripts below. Each quiz checks your interpretation of
+an example. The page shows read-only source snapshots. It cannot run the cluster scripts and has no kubeconfig.
+
 ## Directory Layout
 
 ```text
@@ -39,14 +46,45 @@ postgres-cnpg/
 
 ---
 
-## Quickstart
+## Optional infrastructure setup
+
+The following procedure is separate from the web course. It can download tools,
+images and manifests, build software, delete pods and replace synthetic data.
+Use only a disposable local `kind-cnpg-lab` context. Review the operator manifest,
+base images and dependencies before provisioning. Use a reviewed local copy
+of the CNPG release manifest. The web course needs none of these downloads.
+
+The scripts require Python 3 on the host. They check the current context,
+compare its API address and certificate authority with the local kind cluster,
+then pin the connection for the run. Use one script at a time. These checks
+do not protect data inside the intended disposable cluster. Reserve the lab
+table names for synthetic data.
+
+* Labs 01, 02, 04 and 07 report the observed primary change and when the
+  polling client first found a write acknowledgment from the new primary.
+  This is an upper bound on the observed recovery time.
+* Lab 06 refuses to replace an existing backup or recovery cluster. Keep
+  the restored database for inspection. Use a fresh lab for a repeat run.
+* Lab 07 verifies a fencing metric separately. Its partition exercise cannot
+  establish that two primaries never overlapped.
+* Labs 09 and 10 require unused namespaces. Their reported promotion and
+  rollout timings are control-plane observations.
+
+Run `bash tests/cnpg-safety.sh` from the repository root to test the guards
+with mocked commands. No cluster is required.
+
+Lab 08 expects a reviewed, preloaded `db-labs/kafka-bench:local` image on
+each node with Python, psycopg2 and kafka-python-ng. There is no runtime pip
+installation. The consumer reports `consumer_sec` and `consumer_rate` excluding
+producer time, replacing the former `e2e_sec` and `e2e_rate` fields.
+
 
 ```bash
 cd postgres-cnpg
 mise trust
 mise exec -- kind create cluster --config manifests/kind-config.yaml
-mise exec -- kubectl apply --server-side -f \
-  https://raw.githubusercontent.com/cloudnative-pg/cloudnative-pg/release-1.31/releases/cnpg-1.31.0.yaml
+mise exec -- kubectl --context kind-cnpg-lab apply --server-side -f \
+  "${CNPG_MANIFEST:?Set CNPG_MANIFEST to the reviewed local cnpg-1.31.0.yaml}"
 
 # Build & load pg17 + barman-cli-cloud image into kind nodes
 docker build -f manifests/Dockerfile.pg17-barman -t docker.io/library/pg17-barman:17-bookworm manifests/
@@ -55,10 +93,10 @@ for node in cnpg-lab-control-plane cnpg-lab-worker cnpg-lab-worker2; do
 done
 
 # Deploy MinIO, Prometheus/Grafana, PostgreSQL cluster & PgBouncer Pooler
-mise exec -- kubectl apply -f manifests/minio.yaml
-mise exec -- kubectl apply -f manifests/monitoring.yaml
-mise exec -- kubectl apply -f manifests/pg-cluster.yaml
-mise exec -- kubectl apply -f manifests/pooler-rw.yaml
+mise exec -- kubectl --context kind-cnpg-lab apply -f manifests/minio.yaml
+mise exec -- kubectl --context kind-cnpg-lab apply -f manifests/monitoring.yaml
+mise exec -- kubectl --context kind-cnpg-lab apply -f manifests/pg-cluster.yaml
+mise exec -- kubectl --context kind-cnpg-lab apply -f manifests/pooler-rw.yaml
 
 # Run any lab
 ./labs/01-switchover.sh

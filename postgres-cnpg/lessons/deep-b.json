@@ -1,0 +1,374 @@
+[
+  {
+    "id": 6,
+    "minutes": 24,
+    "sections": [
+      {
+        "title": "A durable mistake is still a mistake",
+        "body": [
+          "CloudNativePG’s synchronous standby can preserve a committed change through a primary failure. That includes a committed DROP TABLE. Promotion moves the database to another instance following the same history. Point-in-time recovery reconstructs an earlier history on a separate instance, which lets you inspect and export data while keeping the source available.",
+          "The lab takes the base backup before creating orders_pitr. That ordering is deliberate. The restored table and both batches must come from WAL replay after the backup. Recovering the backup without subsequent WAL would leave the table absent."
+        ]
+      },
+      {
+        "title": "Read the backup and WAL sequence",
+        "body": [
+          "The Backup object chooses the primary as the backup target and uses barmanObjectStore, configured on pg-lab to use MinIO. A completed Backup identifies the intended starting point. A successful restore verifies that it is usable. The replay also needs the intervening WAL segments through the target. An object count or a healthy operator alone cannot establish that the required sequence is complete.",
+          "The script commits rows 1–500, requests a WAL segment switch, and then commits rows 501–750. It captures the database server’s clock after the second successful write. The next switch, after the DROP, helps make the later WAL available to the archive. A segment switch can make a segment eligible for archiving. The object upload finishes asynchronously."
+        ],
+        "code": "SELECT archived_count, last_archived_wal, last_archived_time,\n       failed_count, last_failed_wal, last_failed_time\nFROM pg_stat_archiver;",
+        "caption": "Run against the source when diagnosing a stalled archive. Compare last successful and failed archives with the WAL required for the restore. Counters describe this server’s statistics window."
+      },
+      {
+        "title": "Pick a target between two commits",
+        "body": [
+          "The target is 00:44:05.320843+00 in the recorded run. At that point both INSERT batches had committed. The DROP followed at 00:44:08.673432+00, leaving about 3.35 seconds of separation. A target between the first and second commits would restore 500 rows. A target after the DROP commit would reproduce the removal.",
+          "Choose the target using the timing of committed changes and record its UTC offset. A row’s created_at is assigned while the INSERT runs and can precede its commit. If investigating an incident with uncertain timestamps, validate a conservative candidate on a separate cluster before choosing a later safe boundary."
+        ]
+      },
+      {
+        "title": "Verify recovered contents and source identity",
+        "body": [
+          "The new Cluster gets bootstrap.recovery.source from the named pg-lab-archive entry. That entry selects the pg-lab archive lineage with serverName, plus the MinIO endpoint and credentials. The recoveryTarget stops replay at the selected time. Confirm that your SQL session connects to the restored cluster before interpreting its results.",
+          "The recorded run took 25.92 seconds from restore submission to Ready. That figure combines provisioning, base-backup transfer, and WAL replay under this lab’s conditions. The source still returned false for table presence. On the restored cluster the two groups contained 500 and 250 records with zero digest mismatches. Those results check contents as well as readiness."
+        ],
+        "code": "SELECT batch, count(*) AS rows, min(id), max(id),\n       count(*) FILTER (WHERE payload_md5 <> md5(payload)) AS bad\nFROM orders_pitr\nGROUP BY batch\nORDER BY batch;",
+        "caption": "On the restored cluster expect batch 1 to span IDs 1–500 and batch 2 to span 501–750. Check source table presence separately with to_regclass('public.orders_pitr')."
+      },
+      {
+        "title": "Triage restore failure before changing the target",
+        "body": [
+          "If the restore never becomes Ready, inspect the recovery pod events and startup logs for image or storage failures, then check archive endpoint, credentials, serverName, and the exact missing WAL filename. If the restored server starts but the table is absent, validate the cluster endpoint, the selected target, and which backup lineage it used.",
+          "An archive gap through the necessary WAL prevents recovery to the requested point even if newer segment objects exist. For an operational recovery drill, record the newest independently restorable timestamp and the separate time to validate and return service. Keep a successful restore isolated until you know which rows need to be copied back and how they interact with newer source writes."
+        ]
+      }
+    ],
+    "exercise": {
+      "prompt": "The restore starts successfully and shows 500 valid rows. The source still shows the table dropped. Identify the most likely target placement and the evidence you would gather before restoring again.",
+      "hint": "Place the target relative to the two INSERT commits, then check the recovery cluster identity and archive progress.",
+      "solution": "A target after batch 1 and before batch 2 produces exactly 500 rows. Verify the session points to the recovery cluster and read its target and replay logs. Choose a later target after batch 2 committed and before DROP. Confirm required WAL is available, then check both batch groups and their checksums."
+    },
+    "checks": [
+      {
+        "question": "The base backup succeeded and a newer WAL object exists, but the recovery log asks for a missing earlier segment. What follows?",
+        "choices": [
+          "Use the newer object to resume at its first record.",
+          "Replay needs the missing segment to reach the target in this backup chain.",
+          "Move the target forward to force PostgreSQL to skip the gap."
+        ],
+        "correct": 1,
+        "why": "WAL replay follows the history in sequence. A later segment cannot replace the commits and page changes in the missing one."
+      },
+      {
+        "question": "Which result best verifies the scope of the exercise?",
+        "choices": [
+          "The restored cluster is Ready and the archive contains objects.",
+          "The source and restore have identical timestamps.",
+          "The restore has both expected batches with valid digests and the source still lacks the table."
+        ],
+        "correct": 2,
+        "why": "The combination verifies the requested earlier state and confirms that it was reconstructed separately."
+      }
+    ]
+  },
+  {
+    "id": 7,
+    "minutes": 27,
+    "sections": [
+      {
+        "title": "Read the standby delay where the script applies it",
+        "body": [
+          "The sweep changes standby egress with a netem queue on eth0 and leaves the write client using the primary service. With synchronous replication set to any one standby, one timely standby reply can satisfy the wait. This lab delays both standbys, so neither provides the original fast path.",
+          "Each trial runs pgbench with 16 clients, 8 threads, and a 15-second target duration. Treat its average latency as transaction latency, which includes work and contention as well as synchronous commit. Shared rows in a benchmark can amplify queueing when concurrent transactions wait longer to finish."
+        ],
+        "code": "SELECT application_name, sync_state, write_lag, flush_lag, replay_lag\nFROM pg_stat_replication;\nSHOW synchronous_commit;\nSHOW synchronous_standby_names;",
+        "caption": "Run on the primary. The sync configuration shows who can satisfy the wait. The lag columns describe recent reported progress and can be NULL when there is no recent measurement."
+      },
+      {
+        "title": "Cross-check latency against throughput",
+        "body": [
+          "The historical sweep reported 962.14, 128.35, and 45.83 transactions/s at 0, 50, and 150 ms of added standby delay. It reported average transaction latencies of 16.63, 124.66, and 349.11 ms. The 150 ms trial completed about one twenty-first as many transactions per second as the baseline.",
+          "A rough concurrency check is 16 divided by 0.34911 seconds, or about 45.8 transactions/s. That matches the slow trial because pgbench clients keep requests in flight with little think time. That latency reflects the complete transaction, including queueing and contention. To isolate commit cost, compare a low-contention single-writer transaction and separately sample waits."
+        ]
+      },
+      {
+        "title": "Separate three recovery milestones",
+        "body": [
+          "The partition occurs while eight checksummed writers use the read-write service. The operator can take longer to report a replacement than it takes after an explicit pod deletion, because a traffic drop can leave a pod object present while health checks expire. The historical report observed 55.70 seconds to the new primary in status.",
+          "The current script first watches currentPrimary, then checks for a client ACK whose recorded server address matches the new pod. That second time is when the host observed an ACK, so it includes detection and polling overhead. Finally, it heals the partition and waits for the cluster Ready condition. Those three timestamps answer different operational questions."
+        ]
+      },
+      {
+        "title": "Read ACK integrity in both directions",
+        "body": [
+          "Each logged ACK includes worker ID, sequence, and payload digest. The helper compares those identities with committed rows on the new primary and separately recomputes stored digests. An ACK absent from the database represents lost or mismatched acknowledged data. A row absent from the ACK file can be an in-flight transaction whose response did not reach the writer.",
+          "Zero missing ACKs bounds loss for this recorded workload. The read-write service and ACK logs observe the selected endpoint, so they cannot establish whether PostgreSQL was writable on both instances during the fault. Testing that hypothesis requires time-aligned observations of both sides, with independent reachability to the isolated instance."
+        ],
+        "code": "SELECT inet_server_addr(), pg_is_in_recovery(),\n       current_setting('transaction_read_only');",
+        "caption": "For direct read-only diagnostics, capture endpoint identity, role, and default read-only state separately on both sides. A time series and reachability record are necessary to interpret a missing sample."
+      },
+      {
+        "title": "Require fencing evidence from the selected pod",
+        "body": [
+          "The last part puts a fencing annotation on a selected standby. An accepted annotation shows the request reached Kubernetes. The script polls that standby’s metrics endpoint for cnpg_collector_fencing_on with a sample value of 1 before counting it as evidence.",
+          "If the metric is absent, distinguish an unreachable metrics proxy from a reachable exporter with no matching sample. Check the target pod identity and logs. When the test finishes, the script clears only its own annotation and removes its own tagged network rules and queueing discipline. These details prevent unrelated rules from changing the next measurement."
+        ]
+      }
+    ],
+    "exercise": {
+      "prompt": "An observer reports 35 s to a changed currentPrimary, an ACK from its address by 40 s, and Ready at 72 s. A scrape of the selected standby failed. Write the four lines you would put in the results.",
+      "hint": "Give every time a measurement name. A failed scrape is missing evidence about the selected standby.",
+      "solution": "Record status change at 35 s, client write ACK observed by 40 s, and cluster Ready at 72 s. Mark fencing evidence unavailable and inspect the scrape or selected pod. The three recovery times cannot establish absence of simultaneous primaries."
+    },
+    "checks": [
+      {
+        "question": "A test delays one of the two synchronous standbys while the other remains healthy. What outcome is plausible with synchronous any 1?",
+        "choices": [
+          "The healthy standby satisfies the commit wait, leaving much of the fast path intact.",
+          "Every commit needs acknowledgments from both standbys.",
+          "The primary switches its client service to the delayed standby."
+        ],
+        "correct": 0,
+        "why": "The quorum requires one qualifying standby acknowledgment, and either eligible standby can supply it."
+      },
+      {
+        "question": "The partition test finds zero missing ACKs, and later a separate standby reports fencing-on = 1. Which conclusion is supported?",
+        "choices": [
+          "Both sides were independently probed for write behavior throughout the partition.",
+          "The former primary was proven fenced throughout the partition.",
+          "The recorded ACKs survived, and the selected standby reported fencing during the explicit check."
+        ],
+        "correct": 2,
+        "why": "The reconciliation and metric describe separate observations. Neither observes both instances throughout the earlier partition."
+      }
+    ]
+  },
+  {
+    "id": 8,
+    "minutes": 32,
+    "sections": [
+      {
+        "title": "Follow each event through the actual benchmark",
+        "body": [
+          "The single-row baseline has eight threads write 500 rows each with autocommit enabled. Each successful INSERT commits its own row. The bulk path first empties events_ingest, then produces 100,000 events to the four-partition Redpanda topic. Only after the producer process returns does the shell run the COPY consumer.",
+          "The producer encodes three tab-separated fields from each synthetic event. tenant_id is event_id modulo 64, and the tenant value is the message key. linger_ms=10 and batch_size=65536 configure the producer’s client-side batches for sending to Redpanda. The consumer’s batch size independently determines PostgreSQL transaction size. Ordering within a partition also gives no global order across four partitions."
+        ],
+        "code": "for eid in range(1, args.events + 1):\n    tid = eid % 64\n    msg = f\"{eid}\\t{tid}\\t{payload}\".encode(\"ascii\")\n    producer.send(args.topic, key=str(tid).encode(\"ascii\"), value=msg)\nproducer.flush()",
+        "caption": "bench.py builds and sends events, then flushes before it stops the producer timer. The printed event count is the configured count, so confirm actual delivery with broker observations or the loaded keys."
+      },
+      {
+        "title": "Trace a full batch from buffer to commit",
+        "body": [
+          "The consumer begins at the earliest position when its new group lacks an offset. The consumer decodes each message as ASCII and appends the text and a newline to a StringIO buffer. At 2,000 rows the helper rewinds the buffer, streams it into COPY FROM STDIN, and commits. If a partial batch remains at the end, it commits that batch too.",
+          "100,000 divides exactly by 2,000, so a complete run has 50 PostgreSQL transactions. The single-row path would perform 100,000 commits if it loaded the same number of events. COPY also amortizes SQL command overhead. The table still incurs primary-key index and WAL work for each row, and the batch’s changes become visible together at commit."
+        ],
+        "code": "def flush_batch(buf: io.StringIO) -> float:\n    buf.seek(0)\n    tb0 = time.perf_counter()\n    cur.copy_expert(f\"COPY {tbl} (event_id, tenant_id, payload) FROM STDIN\", buf)\n    conn.commit()\n    return time.perf_counter() - tb0",
+        "caption": "The database-call timer starts after rewinding and ends after the commit call returns. Each measured batch includes client/server transfer and database work."
+      },
+      {
+        "title": "Put the timers on one timeline",
+        "body": [
+          "The historical report gives 2.954 s for producing and flushing, then 1.458 s for the consumer loop and its teardown. In current bench.py the PostgreSQL connection and cursor are set up before that second timer starts. The consumer needs to fetch, decode, append, run COPY, and commit. On exit it also closes the cursor, connection, and consumer.",
+          "0.557 s is the sum of the database-call intervals inside those 1.458 seconds. The remainder, about 0.901 s, includes consumption and buffering plus code and shutdown overhead outside those intervals. Add the serial phases once. 2.954 + 1.458 gives about 4.412 s of measured work. A whole-script stopwatch would also include setup, invocation gaps, checks, and other unmeasured work."
+        ],
+        "code": "Producer stage           2.954 s\nConsumer stage           1.458 s\n└─ COPY + commit calls   0.557 s   already inside consumer stage\n\nMeasured stages together 4.412 s",
+        "caption": "Rounded historical durations. The database interval is nested, so including it a second time would double-count those calls."
+      },
+      {
+        "title": "Match throughput to the workload and timer",
+        "body": [
+          "The recorded throughput was 1,045.9 rows/s for the 4,000-row baseline, 68,583.2 rows/s for the prefilled backlog, and 179,416 rows/s inside the COPY and commit calls. Divide 100,000 by 4.412 to get about 22,665 rows/s across the two serial measured phases, approximately 21.7 times the baseline rate. The displayed phase-specific rates use unrounded measurements.",
+          "The report’s 65.6× and 171.5× comparisons use successively smaller timing scopes. They indicate which work batching helps, while the benchmark also changes row count and the client execution pattern. A controlled follow-up can use the same input volume and payload, include connection setup consistently, and vary batch size alone. Track latency to commit as well as rows/s, since larger batches can improve throughput while making individual events wait longer."
+        ]
+      },
+      {
+        "title": "Reconcile what landed before interpreting performance",
+        "body": [
+          "The shell expects count, minimum ID, and maximum ID to be 100000, 1, and 100000. Because event_id is a primary key, there are exactly as many unique IDs as integers in that inclusive range, so the check proves complete ID coverage for this run. Payload and tenant validation require additional predicates. The stronger read-only check below catches mapping or fixture-body changes.",
+          "The WAL delta is computed from two pg_current_wal_lsn samples. A WAL difference of 22.51 MiB across 100,000 rows is about 236 bytes per row. This window spans the producer and consumer stages, so any concurrent writes in the cluster can inflate the number. Dividing the LSN difference by rows gives a workload estimate, separate from compressed archive storage."
+        ],
+        "code": "SELECT count(*) AS rows, min(event_id), max(event_id),\n       count(*) FILTER (WHERE tenant_id <> event_id % 64) AS wrong_tenant,\n       count(*) FILTER (WHERE payload <> repeat('e', 80)) AS wrong_payload\nFROM events_ingest;",
+        "caption": "For a replay of the default fixture, the tenant assignment is event_id modulo 64 and the payload is 80 e characters. Use the check while the table exists."
+      },
+      {
+        "title": "Design recovery around the database and offset boundary",
+        "body": [
+          "The benchmark disables automatic offset commits and never explicitly commits offsets. It uses a fresh, time-derived group for a fresh backlog. If the consumer fails after batch 17 commits, those 34,000 rows can remain even though the consumer does not print a successful final summary. A fresh earliest replay can hit duplicate keys and abort its first conflicting COPY transaction.",
+          "A restartable pipeline needs a deliberate policy for that gap. Write events idempotently using stable IDs, commit the database transaction, then record only the highest contiguous successfully persisted offset for each partition. A crash between database commit and offset acknowledgment can replay rows, so deduplication must remain safe under that failure. Advancing offsets ahead of a durable database commit can lose data.",
+          "If loading stops early, inspect the exception or broker fetch timeout, committed row count, and per-partition positions before retrying. Compare the producer’s queued count to downstream coverage. These measurements cover a single broker and a fresh consumer group. Testing recoverability requires separate broker-loss, consumer-rebalance, and replay experiments."
+        ]
+      }
+    ],
+    "exercise": {
+      "prompt": "A load fails after 17 full batches commit. The broker still holds the original 100,000 events. Explain the rows that remain, what an earliest restart could do, and the rate you would quote for the historical serial run.",
+      "hint": "Separate the SQL transaction boundary from the consumer offset boundary. The database timer belongs inside the consumer phase.",
+      "solution": "The 17 committed batches represent 34,000 rows, with any unfinished transaction excluded. A fresh earliest consumer can encounter those IDs again and fail on the primary key. Use a retry-safe write path and advance each partition offset only after its rows are durable. The historical serial measured phases took 2.954 + 1.458 = 4.412 s, or about 22,665 rows/s."
+    },
+    "checks": [
+      {
+        "question": "If the requested total were 100,001 events and the producer and consumer both completed, how many commits would the existing loop issue with batches of 2,000?",
+        "choices": [
+          "50 commits. The final event is read but left buffered.",
+          "51 commits. Fifty full batches are followed by one partial batch.",
+          "100,001 commits because COPY sends rows individually."
+        ],
+        "correct": 1,
+        "why": "The loop flushes every full buffer and has a final flush when batch_rows remains positive."
+      },
+      {
+        "question": "A retryable consumer commits a PostgreSQL batch and dies before it records the corresponding offsets. What design correctly handles the next delivery?",
+        "choices": [
+          "Replaying the affected messages is expected, so make database writes idempotent using their stable event IDs.",
+          "Commit the next offsets before retrying the database transaction.",
+          "Delete the primary key so the same events can be stored again without errors."
+        ],
+        "correct": 0,
+        "why": "The broker may redeliver events whose rows already committed. Stable IDs let the application recognize and safely handle that replay."
+      }
+    ]
+  },
+  {
+    "id": 9,
+    "minutes": 24,
+    "sections": [
+      {
+        "title": "Read two complete clusters behind two service addresses",
+        "body": [
+          "The manifest creates pg-shard-1 and pg-shard-2. Each has two PostgreSQL instances, 128 MiB of shared_buffers, a separate 512 MiB storage request per instance, and synchronous any one configured. The client has two target addresses and credentials. Each read-write service follows its own cluster’s primary.",
+          "Sharding divides the write set before PostgreSQL receives statements. The benchmark chooses a target by worker index and keeps that worker on its assigned shard. A failover on shard 1 can change the service back end, while moving a row to shard 2 would change which cluster owns it and needs an application routing decision."
+        ],
+        "code": "idx = wid % len(targets)\ntgt = targets[idx]\noid = wid * 1_000_000 + seq",
+        "caption": "The helper chooses the target by worker parity in this two-target run. It gives workers disjoint order ID ranges. A production tenant router would need a stable, shared mapping used on both reads and writes."
+      },
+      {
+        "title": "Explain aggregate throughput and the traffic split",
+        "body": [
+          "The throughput phase uses 16 workers for a nominal 15 seconds and times from worker start until they have all joined. With two targets, eight threads send to each cluster. The historical report gives 877.5 and 875.7 transactions/s by shard. Adding measured rates over the same observation interval gives 1,753.2 combined transactions/s.",
+          "The equal worker split makes a balanced benchmark. It tells little about a real workload with one dominant tenant. A shard key should colocate data that shares a transaction and distribute the write volume. A follow-up can send the same total load with one hot shard and compare shard-level latency, utilization, and errors rather than relying on the sum."
+        ]
+      },
+      {
+        "title": "Interpret an asymmetric failure",
+        "body": [
+          "The failure run starts eight new writers split four per shard and force-removes only shard 1’s primary pod. It waits for that shard’s status to name a different primary, then allows more writes before stopping the workload. The historical 16.53 seconds is a status-observed promotion interval, with 82 errors recorded on shard 1. Shard 2 reported 13,797 successful writes and zero errors.",
+          "One affected shard means half the benchmark’s worker assignments went to the affected shard. The share of affected users and transactions depends on routing and traffic in the deployed application. Both clusters still share the local kind host and may share network and storage resources. This experiment isolates a primary loss, while a shared dependency failure could affect both."
+        ]
+      },
+      {
+        "title": "Trace the pass condition to the inspected data",
+        "body": [
+          "After stopping workers, the script copies ACK logs from both shards and requires evidence of at least one successful write in each. For shard 1 it exports committed order_id and digest pairs, recomputes stored checksums, and compares sorted keys. comm -23 emits ACKed pairs missing from the database side. Matching counts alone would hide a lost row replaced with another ID.",
+          "Shard 2’s script-level check is nonempty ACKs and zero recorded errors. Verifying shard 2’s data integrity too would require its own committed key export and checksum comparison."
+        ],
+        "code": "SELECT count(*) AS rows,\n       count(*) FILTER (WHERE payload_md5 <> md5(payload)) AS bad\nFROM shard_orders;",
+        "caption": "Run on the intended cluster while the lab data exists. Counts and digests complement the individual ACK-key comparison."
+      },
+      {
+        "title": "Plan the boundary your application must own",
+        "body": [
+          "Two related rows can share a single PostgreSQL transaction if they are routed to the same cluster. A workflow that spans shards needs explicit coordination, such as durable steps with compensating actions and idempotent retries. Global uniqueness, joins, and schema rollout also need a plan because each database sees its own rows.",
+          "When diagnosing a failure to recover, identify whether the client lost a connection to the expected shard, whether that cluster’s status changed, and whether its read-write service points at the replacement. Verify that a retry keeps the same shard routing. Directing an ambiguous write to the other shard could turn an outage into a duplicate or an inconsistent aggregate."
+        ]
+      }
+    ],
+    "exercise": {
+      "prompt": "Eight workers are active. Workers 0, 2, 4 and 6 report errors after the fault, while the other workers have no errors but their ACK file is empty. Explain the routing pattern and decide if the run supports healthy-shard isolation.",
+      "hint": "Apply parity and ask whether the healthy side produced any positive evidence.",
+      "solution": "The even workers use shard 1 and the odd workers use shard 2. The fault matches the expected routing, but zero errors with zero ACKs cannot show useful progress on shard 2. Check worker startup and routing, collect genuine ACKs from both sides, and reconcile shard 1’s ACK keys with its recovered rows."
+    },
+    "checks": [
+      {
+        "question": "An ACK file and the recovered table each have 3,246 rows. Why compare ID and digest pairs anyway?",
+        "choices": [
+          "Identical counts already guarantee that every acknowledged write survived.",
+          "A recovered row could replace a missing acknowledged row in the count, or hold a different digest.",
+          "The comparator determines if all traffic was routed through a single connection."
+        ],
+        "correct": 1,
+        "why": "Identity-level comparison catches missing or changed records even when counts agree."
+      },
+      {
+        "question": "A high-volume tenant owns 70% of all writes and must keep its transactions on one shard. Which claim does the equal-worker run support?",
+        "choices": [
+          "Production throughput doubles regardless of how tenants map to shards.",
+          "Moving arbitrary requests between services preserves transaction boundaries.",
+          "The local benchmark scales balanced independent writes. The dominant tenant can still saturate its assigned shard."
+        ],
+        "correct": 2,
+        "why": "Even worker assignment balances synthetic traffic. A real routing key can concentrate traffic, and cross-shard redistribution has transaction implications."
+      }
+    ]
+  },
+  {
+    "id": 10,
+    "minutes": 24,
+    "sections": [
+      {
+        "title": "Separate the SQL gateway from the replicated ranges",
+        "body": [
+          "The manifest starts three CockroachDB v24.3.6 nodes. A headless service supplies stable peer names for the nodes to join. The benchmark’s public service gives clients a SQL endpoint. A connection lands on a gateway node, which coordinates work on the ranges holding the relevant keys.",
+          "A range is a section of keyspace whose replicas agree using Raft. Losing one node can interrupt connections it hosted and affect ranges depending on it for leadership or leaseholding. Work on surviving gateways and ranges with sufficient replicas may continue. Distinguishing routing failures from range-level problems requires telemetry beyond the aggregate error count."
+        ]
+      },
+      {
+        "title": "Read throughput and recovery as separate experiments",
+        "body": [
+          "The steady-state test starts 16 Python threads for 15 seconds, with one autocommitted INSERT per transaction. The comparison runs the same workload shape on two app-routed PostgreSQL shards. The historical results were 2,486.2 transactions/s and 6.42 ms mean successful latency for CockroachDB versus 1,753.2 transactions/s and 9.08 ms for the two shards. The rate ratio is about 1.42×.",
+          "The architectures differ in routing, storage, replica topology, and resources. The one-row benchmark measures steady inserts and mean successful latency. Cross-range transactions, complex queries, skew, and tail latency need separate measurements. Repeat measurements at different concurrency and key distributions before attributing the gap to a single architectural choice."
+        ],
+        "code": "t0 = time.perf_counter()\ncur.execute(sql, (oid, wid, payload, digest))\ndt_ms = (time.perf_counter() - t0) * 1000.0",
+        "caption": "The benchmark counts a successful autocommitted INSERT and records the elapsed client call. The mean is computed over successes, so review the error counter alongside it."
+      },
+      {
+        "title": "Measure the fault at the right boundary",
+        "body": [
+          "The fault phase starts eight writers, removes cockroachdb-0, lets the workload continue, and then stops it. The historical report lists 11 client errors and 10.26 seconds until three healthy nodes. In the current script the rollout observation happens after the workload stop and a further wait, so the printed readiness duration is an observation bound from the fault, with intentional pauses included.",
+          "Client recovery needs client timestamps such as last successful write before the fault and first successful write after it, ideally per connection or key distribution. The helper’s err_window_sec spans the first and last recorded errors, and is zero with fewer than two errors. A client that is blocked without returning an error, or a healthy connection that continues serving traffic, may be invisible in that span."
+        ]
+      },
+      {
+        "title": "Read the ACK audit and handle ambiguous outcomes",
+        "body": [
+          "Each autocommitted statement whose client call returns success adds an order ID and digest to the ACK file. The helper reconnects on exceptions and advances its sequence, so a retry in a real application that reuses the same business key is a different policy. An error can occur after a server commits but before the response arrives. The failed attempt can therefore appear as a committed database row with no matching ACK.",
+          "The lab requires a nonempty ACK file, recomputes MD5 values on the surviving data, then checks that all ACKed pairs exist. Eleven errors and zero missing ACKs can both be true. Analyze retryable concurrency errors, ambiguous results, and connection failures separately before applying retries, and keep stable identifiers to reconcile requests whose outcomes are unknown."
+        ],
+        "code": "SELECT count(*) AS persisted_rows,\n       count(*) FILTER (WHERE payload_md5 <> md5(payload)) AS bad\nFROM crdb_orders;",
+        "caption": "Use this alongside the original ACK keys. A valid row count and digest check alone cannot show which client acknowledgments were preserved."
+      },
+      {
+        "title": "Decide what the node-loss evidence covers",
+        "body": [
+          "The lab runs three pods on a local kind topology and uses emptyDir for each node’s store. Losing the pod exercises a new local store and continued service from surviving replicas. The exercise covers one lost node. Zone loss and sustained loss of quorum require separate fault tests.",
+          "To compare designs for a practical workload, define the same failure, client retry policy, durability check, warmup and measurement windows, and latency percentiles on both platforms. Include a transaction touching keys across range boundaries when cross-partition transactions matter. The sharded CNPG benchmark provides no single transaction spanning its two independent databases, so keep that workload requirement explicit in the comparison."
+        ]
+      }
+    ],
+    "exercise": {
+      "prompt": "A status chart shows 3/3 ready at 12 s. One gateway connection failed immediately and its client resumed at 2 s. Another client never returned an error. Sketch the measurements you would report and what would establish whether acknowledged writes survived.",
+      "hint": "Keep per-client observations separate from membership health. Compare the ACK keys with durable rows.",
+      "solution": "Report cluster readiness observed at 12 s, the first client’s observed interruption up to 2 s after the fault, and the second client’s progress or latency from its actual samples. Record positive ACK counts, missing key/digest pairs, and checksum mismatches. A lack of errors by itself leaves the second client’s progress uncertain."
+    },
+    "checks": [
+      {
+        "question": "A failure report shows err_window_sec = 0 and exactly one error. What can you infer?",
+        "choices": [
+          "The affected statement recovered immediately.",
+          "All three nodes became ready before the error.",
+          "The helper needed at least two errors to compute an error span. The duration of disruption remains unknown."
+        ],
+        "correct": 2,
+        "why": "The zero is how the helper represents a span that cannot be measured with fewer than two errors."
+      },
+      {
+        "question": "A row exists after the fault, but its ID is absent from the ACK file. Which explanation fits this benchmark?",
+        "choices": [
+          "The server could have committed before the connection failed to return success to the client.",
+          "The row must have been dropped and reinserted by the comparison script.",
+          "Its presence proves the client recorded two successes."
+        ],
+        "correct": 0,
+        "why": "A response can be lost after commit. The audit looks for ACKed keys missing from storage. Classifying extra durable rows requires checking their original request outcomes."
+      }
+    ]
+  }
+]

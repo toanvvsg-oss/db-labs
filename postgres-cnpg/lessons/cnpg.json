@@ -1,0 +1,292 @@
+[
+  {
+    "id": 1,
+    "title": "Plan a primary switchover",
+    "summary": "Follow a planned handoff while a client keeps submitting writes.",
+    "level": "Beginner",
+    "minutes": 10,
+    "explain": [
+      "CloudNativePG manages a PostgreSQL primary and its standbys. A switchover promotes a chosen standby during planned work. Clients still use the read-write service, but existing connections can be interrupted while it changes targets.",
+      "The script records an acknowledgment (ACK) when the client sees success. It compares those write identities with the new primary’s rows and recomputes the payload checksums."
+    ],
+    "diagram": "client → read-write service → old primary\n                             └→ new primary after handoff\nACK log → compare keys and checksums on new primary",
+    "predict": "Can a client see write errors during a switchover even when all acknowledged writes survive?",
+    "steps": [
+      "Mark the old primary, new primary and client on the diagram.",
+      "Work through the sample key comparison. Count an ACK as missing only if its key is absent on the new primary.",
+      "Compare the two reported switchover times. Explain why a role change and a client reconnect are different events."
+    ],
+    "example": "-- Sample row identities. Expected result: zero rows.\nSELECT id FROM (VALUES (21), (31), (38)) AS ack(id)\nEXCEPT\nSELECT id FROM (VALUES (20), (21), (31), (38)) AS persisted(id);",
+    "observe": "The report records 3.13 and 3.15 seconds for two handoffs and zero missing ACKs. Clients reported nine and eight unsuccessful attempts, respectively. This was a one-writer test. A meaningful integrity check also needs a nonempty ACK log.",
+    "question": "Which observation demonstrates preservation of acknowledged writes?",
+    "choices": [
+      "Every logged ACK identity is present on the new primary.",
+      "The new primary name differs from the old one.",
+      "There are no gaps in the attempted sequence."
+    ],
+    "correct": 0,
+    "why": "The client’s ACK identities directly test whether the promised writes survived. A primary change or a count alone cannot establish that.",
+    "source": "postgres-cnpg/labs/01-switchover.sh"
+  },
+  {
+    "id": 2,
+    "title": "Recover after a primary disappears",
+    "summary": "Distinguish promotion, application recovery and a return to full redundancy.",
+    "level": "Intermediate",
+    "minutes": 12,
+    "explain": [
+      "The script simulates abrupt loss by force-deleting the primary pod with eight clients writing. CloudNativePG promotes a standby, then restores the missing member.",
+      "A transaction can commit just before the network connection closes. Its row may survive even if the client never received success. A retry needs a stable operation identity if duplicates would matter."
+    ],
+    "diagram": "primary disappears → standby promoted → clients resume writes\n                                       └→ full redundancy returns later",
+    "predict": "Can the recovered database contain more rows than the client acknowledged?",
+    "steps": [
+      "Label the three clocks in the example as promotion, client outage and cluster healing.",
+      "Subtract client ACKs from persisted rows, then explain why you still need to compare specific IDs.",
+      "Sketch how a client could check for a previously submitted order after an ambiguous response."
+    ],
+    "example": "-- Recorded sample, shown as one summary row.\nSELECT 2.17 AS promotion_s, 2.75 AS write_gap_s,\n       12.44 AS three_ready_s, 1088 AS acked, 1089 AS persisted;",
+    "observe": "The historical run reported zero missing ACKs, zero checksum errors and one extra persisted row. The current script times the status change from the fault request. It separately polls for an acknowledged write from the promoted instance. Neither observation gives an exact outage interval.",
+    "question": "Why might a persisted row be absent from the client’s ACK log?",
+    "choices": [
+      "The standby must insert all rows twice.",
+      "The connection closed after commit and before the success response.",
+      "The client log always omits the last update."
+    ],
+    "correct": 1,
+    "why": "The database and the client observe different events. A durable commit can happen before the client learns the outcome.",
+    "source": "postgres-cnpg/labs/02-hard-failover.sh"
+  },
+  {
+    "id": 3,
+    "title": "Find the pgbench throughput ceiling",
+    "summary": "Read TPS and latency together as concurrent demand increases.",
+    "level": "Intermediate",
+    "minutes": 12,
+    "explain": [
+      "This script runs a TPC-B-like write workload for ten seconds at each of four client counts. TPS measures transactions finished per second. Average latency measures how long an individual transaction took.",
+      "Once a shared resource saturates, extra clients can spend more time waiting. This short experiment cannot isolate the bottleneck or establish a general PostgreSQL capacity limit."
+    ],
+    "diagram": "8 → 16 → 32 → 64 clients\nTPS             ───────↗\nmean latency    ────↗↗↗",
+    "predict": "What would throughput and latency look like if 64 clients spent most of their extra time waiting?",
+    "steps": [
+      "Compare the 8-client and 64-client rows. Calculate both the TPS gain and latency multiplier.",
+      "Find the point where doubling clients first adds fewer than 25 TPS.",
+      "Name two measurements that could help separate lock contention from storage or replication waits."
+    ],
+    "example": "-- Report sample. Columns: clients, TPS, average milliseconds.\nVALUES (8, 1011.0, 7.91), (16, 1022.8, 15.64),\n       (32, 1094.3, 29.24), (64, 1115.3, 57.38);",
+    "observe": "Eight times as many clients yielded about 10% more TPS and more than seven times the average latency. No failed transactions were reported. The average gives no tail-latency measurement.",
+    "question": "What is the strongest conclusion from the sample?",
+    "choices": [
+      "PostgreSQL has a universal limit of 1,115 TPS.",
+      "Replication was certainly the sole bottleneck.",
+      "Extra clients mainly increased wait time near this workload’s limit."
+    ],
+    "correct": 2,
+    "why": "From 32 to 64 clients, average latency nearly doubled for an additional 21 TPS. More measurements would be needed to identify the bottleneck.",
+    "source": "postgres-cnpg/labs/03-pgbench-ceiling.sh"
+  },
+  {
+    "id": 4,
+    "title": "Fail over under heavy WAL load",
+    "summary": "Compare durability and recovery timing while write-ahead log volume rises.",
+    "level": "Advanced",
+    "minutes": 13,
+    "explain": [
+      "Write-ahead log (WAL) records database changes. A standby receives, flushes and replays WAL. Those positions describe different points in the replication pipeline.",
+      "This script combines 24 pgbench clients and 16 writers of 4 KiB checksummed payloads, then abruptly removes the primary. It calculates WAL span from log positions and compares recorded ACKs with recovered rows."
+    ],
+    "diagram": "client writes → primary WAL → standby receives → flushes → replays\n                                                 ↑             ↑\n                                      durability milestone  apply milestone",
+    "predict": "If a standby has flushed a change but has not replayed it, which measurement will reveal that gap?",
+    "steps": [
+      "Subtract the two WAL addresses using pg_wal_lsn_diff in the example.",
+      "Compare the reported polling and write-gap times. Identify which one describes what a writer experienced.",
+      "List two other factors you would measure before attributing a slower promotion to WAL replay."
+    ],
+    "example": "-- Recorded log positions. Compare the span with the report.\nSELECT round(pg_wal_lsn_diff('0/1D05D668', '0/1C1ABD50')\n             / 1048576.0, 2) AS wal_mib;",
+    "observe": "The report records 14.69 MiB across the storm, 17.62 seconds for the status-observed promotion and a 16.36-second write gap. All 1,317 ACKed rows survived. The WAL span is across the run, not the standby’s backlog at the instant of failure.",
+    "question": "Which evidence would best show the standby’s unapplied durable WAL at failure time?",
+    "choices": [
+      "Number of write clients",
+      "Total WAL generated across the storm",
+      "The difference between its flush and replay positions at that time"
+    ],
+    "correct": 2,
+    "why": "Flushed WAL may still await replay. Measuring those two positions together shows that gap, while total WAL produced measures a different interval.",
+    "source": "postgres-cnpg/labs/04-heavy-wal-failover.sh"
+  },
+  {
+    "id": 5,
+    "title": "Find the synchronous quorum boundary",
+    "summary": "Track whether a commit can finish when one or both standbys are unavailable.",
+    "level": "Intermediate",
+    "minutes": 10,
+    "explain": [
+      "The three-instance lab uses synchronous quorum ANY 1. With the lab’s synchronous commit settings, the primary waits for one eligible standby to flush the commit WAL before reporting success.",
+      "With no eligible standby while quorum remains required, the transaction can reach the synchronous replication wait. The script inspects pg_stat_activity during the wait and verifies the row after a standby returns."
+    ],
+    "diagram": "primary + 2 standbys → 2 possible acknowledgments\nprimary + 1 standby  → 1 possible acknowledgment\nprimary + 0 standbys → commit can wait on SyncRep",
+    "predict": "If the primary remains reachable but both standbys are down, can the client connect while its write is still waiting?",
+    "steps": [
+      "Count eligible standby acknowledgments when two, one and zero are available.",
+      "Match IPC / SyncRep in the example to the blocked commit.",
+      "Distinguish the health of the primary from whether it can acknowledge synchronous writes."
+    ],
+    "example": "SELECT pid, wait_event_type, wait_event\nFROM pg_stat_activity\nWHERE wait_event = 'SyncRep';",
+    "observe": "The report records a successful phase-one write in 137 ms. With both standbys gone, the second write showed IPC / SyncRep and completed when a standby returned. The observed stall was about 2.17 seconds. Its duration depends on quorum policy and recovery time.",
+    "question": "What should release a SyncRep wait if the quorum requirement stays unchanged?",
+    "choices": [
+      "A client opening a fresh connection.",
+      "An eligible standby flushing and reporting the required WAL.",
+      "The primary accepting a read."
+    ],
+    "correct": 1,
+    "why": "The wait is for the configured replica acknowledgment. Primary reachability alone does not satisfy ANY 1.",
+    "source": "postgres-cnpg/labs/05-quorum-boundary.sh"
+  },
+  {
+    "id": 6,
+    "title": "Restore to a point before a mistake",
+    "summary": "Choose a recovery target after good writes and before a destructive change.",
+    "level": "Intermediate",
+    "minutes": 13,
+    "explain": [
+      "A standby follows the primary’s WAL, including unwanted changes. Point-in-time recovery (PITR) starts with a base backup and replays archived WAL to a target.",
+      "The script captures a UTC target after two good batches. It boots a separate recovery cluster from a MinIO archive and checks the result while leaving the source at its newer state."
+    ],
+    "diagram": "base backup → 500 rows → +250 rows → target → table removed\n                                    ↑\n                      replay stops in recovery cluster",
+    "predict": "Which targets would recover all 750 rows, and what would a target after the table removal produce?",
+    "steps": [
+      "Place the base backup, two batches, target and table removal in order.",
+      "Use the sample result to explain why the source stays unchanged.",
+      "Choose a verification query for row counts per batch and look for a checksum mismatch."
+    ],
+    "example": "-- Example validation on the restored data.\nSELECT batch, count(*) AS rows,\n       count(*) FILTER (WHERE payload_md5 <> md5(payload)) AS bad\nFROM orders_pitr GROUP BY batch ORDER BY batch;",
+    "observe": "The selected target was about 3.35 seconds before the table removal. The report found 500 plus 250 rows, zero checksum mismatches and a 25.92-second restore. Recovery needs a usable base backup and a continuous archive that reaches the chosen target.",
+    "question": "What can recover the requested state once the unwanted operation has been replayed by both standbys?",
+    "choices": [
+      "A separate restore from backup using archived WAL and a target before the operation.",
+      "A planned handoff to either caught-up standby.",
+      "A client reconnection to the read-write service."
+    ],
+    "correct": 0,
+    "why": "The two standbys have adopted the unwanted change. A targeted archive replay can reconstruct the earlier state in a separate cluster.",
+    "source": "postgres-cnpg/labs/06-pitr-recovery.sh"
+  },
+  {
+    "id": 7,
+    "title": "Interpret network delay, partition and fencing",
+    "summary": "Read three observations that test replication latency, failure detection and isolation.",
+    "level": "Advanced",
+    "minutes": 15,
+    "explain": [
+      "A delay on synchronous standbys can slow commit acknowledgments. A partition makes the primary unreachable and can take longer to detect than a visible pod loss. Fencing isolates an instance to prevent it from serving PostgreSQL.",
+      "The script tests these separately: a delay sweep, a primary partition under eight writers and a fencing metric on a selected standby. It compares ACK identities after the partition."
+    ],
+    "diagram": "slow standby → slower commit ACK\nisolated primary → detection → new primary → old instance rejoins as standby\nexplicit fencing → verify the selected standby's metric",
+    "predict": "Why could a network partition take longer to detect than a force-deleted pod?",
+    "steps": [
+      "Compute how much TPS fell when added standby delay rose from 0 to 150 ms.",
+      "Label the events that must happen between the loss of reachability and safe client recovery.",
+      "Explain what the fencing metric on one selected instance confirms."
+    ],
+    "example": "-- Delay sweep from the report. Columns: injected ms, TPS, average ms.\nVALUES (0, 962.14, 16.63), (50, 128.35, 124.66), (150, 45.83, 349.11);\n-- Separately observed on the explicitly fenced standby:\n-- cnpg_collector_fencing_on 1",
+    "observe": "The report records 55.70 seconds to the status-observed promotion, zero missing ACKs, and the old primary rejoining as a standby after healing. The fencing signal applies to the selected instance. These observations describe this topology and run.",
+    "question": "Which explains the longer wait compared with the reported hard failover?",
+    "choices": [
+      "A network partition always deletes archived WAL.",
+      "A silent loss of connectivity can require health checks to time out.",
+      "PostgreSQL automatically switches all writes to asynchronous mode."
+    ],
+    "correct": 1,
+    "why": "A silent partition supplies less direct evidence of failure. The relevant probes and their configured timeouts may delay the decision to promote.",
+    "source": "postgres-cnpg/labs/07-chaos-split-brain.sh"
+  },
+  {
+    "id": 8,
+    "title": "Batch events with Redpanda and COPY",
+    "summary": "Separate producer time, consumer load time and database-only time.",
+    "level": "Intermediate",
+    "minutes": 12,
+    "explain": [
+      "The baseline commits one row per transaction. The bulk path produces events to a broker, then the consumer sends batches of 2,000 rows using COPY and commits each batch. Batching shares per-transaction work across many rows.",
+      "The script measures production separately from consuming and writing an already produced backlog. The database-only timer is inside the consume stage. The harness does not test offset recovery or exactly-once replay."
+    ],
+    "diagram": "producer → Redpanda buffer → consumer → COPY 2,000 rows → commit\n          [ produce time ] [    consume + load time    ]\n                                      [ database time ]",
+    "predict": "How many database commits does the bulk path need for 100,000 events?",
+    "steps": [
+      "Compute the commit count from the batch size.",
+      "Add the reported produce and consume durations for a rough serial total. Compare it with the consumer-only timing.",
+      "Explain what a check of event count, minimum ID and maximum ID verifies in a table keyed by event ID."
+    ],
+    "example": "-- Read-only check used to reconcile the loaded IDs.\nSELECT count(*) AS events, min(event_id), max(event_id)\nFROM events_ingest;",
+    "observe": "The report lists 1,045.9 rows/s for the single-row baseline, 68,583.2 rows/s to consume and load 100,000 events, and 179,416 rows/s inside the database calls. The producer stage separately took 2.954 seconds. All 100,000 expected IDs were present.",
+    "question": "Which comparison includes the cost of filling an initially empty broker?",
+    "choices": [
+      "Database COPY-only time.",
+      "Consumer plus COPY time for a prefilled backlog.",
+      "The total covering produce and consume/load stages."
+    ],
+    "correct": 2,
+    "why": "The reported consumer metric starts after production. Include both stages to compare elapsed time across this serial benchmark pipeline.",
+    "source": "postgres-cnpg/labs/08-redpanda-copy.sh"
+  },
+  {
+    "id": 9,
+    "title": "Isolate failures across CNPG shards",
+    "summary": "Trace application routing across two independent PostgreSQL clusters.",
+    "level": "Advanced",
+    "minutes": 12,
+    "explain": [
+      "Each shard is its own CNPG cluster with its own primary and standbys. The benchmark uses worker_id modulo the number of targets to split traffic evenly. Real applications need a routing rule that keeps related data together.",
+      "The failure exercise removes shard 1’s primary and tracks both shards. The script compares shard 1’s ACKed keys against its recovered rows and checks whether shard 2 recorded any errors."
+    ],
+    "diagram": "worker 0, 2, 4, … → shard 1 → its primary and standbys\nworker 1, 3, 5, … → shard 2 → its primary and standbys",
+    "predict": "Which workers should keep writing when shard 1 loses its primary?",
+    "steps": [
+      "Assign workers 0 through 7 to shards with the example routing rule.",
+      "Add 877.5 and 875.7 TPS to get the historical aggregate.",
+      "Explain what extra coordination an application would need for a transfer spanning the two shards."
+    ],
+    "example": "SELECT worker_id, 1 + worker_id % 2 AS shard\nFROM generate_series(0, 7) AS workers(worker_id);",
+    "observe": "The report records 1,753.2 combined TPS. In the failure run, shard 1’s promotion took 16.53 seconds, with 82 reported errors and zero missing acknowledged keys. Shard 2 processed 13,797 writes with zero errors. The comparison depends on how evenly the workload was routed.",
+    "question": "Where should a single PostgreSQL transaction for two related rows execute in this design?",
+    "choices": [
+      "On one shard, with both related rows routed there.",
+      "On both shards via the shard 1 read-write service.",
+      "On either shard because both hold every row."
+    ],
+    "correct": 0,
+    "why": "Each CNPG cluster provides transactions for its own data. Keeping related rows together preserves access to that transaction boundary.",
+    "source": "postgres-cnpg/labs/09-sharded-cnpg.sh"
+  },
+  {
+    "id": 10,
+    "title": "Compare a distributed SQL node loss",
+    "summary": "Read a CockroachDB node-loss exercise alongside the two-shard CNPG run.",
+    "level": "Advanced",
+    "minutes": 13,
+    "explain": [
+      "CockroachDB partitions keyspace into ranges and replicates ranges with Raft. A SQL endpoint accepts a query and routes work to the relevant ranges. Losing one node may disrupt only the work that depends on it.",
+      "The script records throughput with 16 threads, then tests a node loss with eight writers and reconciles acknowledged keys. Full three-node recovery and the duration of a client-visible interruption are distinct measurements."
+    ],
+    "diagram": "SQL clients → any available SQL endpoint → range A leaseholder\n                                        ├→ range B leaseholder\n                                        └→ ranges replicate across nodes",
+    "predict": "If one SQL node disappears, which work can continue and which work may have to retry?",
+    "steps": [
+      "Compare the reported throughput with the two-shard CNPG throughput and identify the common workload shape.",
+      "Compare client error counts during both fault tests, then check which timing each script reports.",
+      "Explain why zero missing acknowledged keys and a nonzero error count can both be true."
+    ],
+    "example": "-- Recorded node-loss sample, represented as a summary row.\nSELECT 11 AS client_errors, 0 AS missing_acked_keys,\n       10.26 AS three_nodes_ready_seconds;",
+    "observe": "The report records 2,486.2 TPS in the throughput phase and 11 client errors after node loss. The cluster returned to three healthy nodes in 10.26 seconds. These local measurements are workload-specific. The ACK comparison in this script checks recovered keys and stored digests.",
+    "question": "What does the 10.26-second measurement tell you directly?",
+    "choices": [
+      "The duration of every interrupted client transaction.",
+      "How long the recorded run took to return to three healthy nodes.",
+      "The largest latency of a successful write."
+    ],
+    "correct": 1,
+    "why": "Full membership recovery is a cluster-level milestone. Individual clients may resume earlier, and the figure does not measure each interruption.",
+    "source": "postgres-cnpg/labs/10-cockroachdb.sh"
+  }
+]

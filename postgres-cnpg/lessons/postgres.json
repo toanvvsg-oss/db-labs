@@ -1,0 +1,176 @@
+[
+  {
+    "id": 1,
+    "title": "Filter rows and summarize groups",
+    "summary": "Build a query that reports revenue by buyer from a small order table.",
+    "level": "Beginner",
+    "minutes": 10,
+    "explain": [
+      "SELECT chooses output columns. WHERE filters individual input rows, GROUP BY forms groups, and HAVING filters the groups after aggregation. ORDER BY makes the result order explicit.",
+      "The example uses a common table expression (CTE) and VALUES so you can trace the entire query with the data shown."
+    ],
+    "diagram": "four orders → WHERE paid → group by buyer → HAVING total ≥ 20 → ORDER BY",
+    "predict": "Mai has two small paid orders. Can their combined total satisfy the threshold?",
+    "steps": [
+      "Cross out the pending order before grouping.",
+      "Add the remaining amounts for each buyer.",
+      "Apply the threshold to each sum, then order the surviving groups from largest to smallest."
+    ],
+    "example": "WITH orders(buyer, status, total) AS (\n  VALUES ('Mai', 'paid', 12), ('Mai', 'paid', 9),\n         ('An', 'paid', 30), ('Mai', 'pending', 80)\n)\nSELECT buyer, sum(total) AS revenue\nFROM orders\nWHERE status = 'paid'\nGROUP BY buyer\nHAVING sum(total) >= 20\nORDER BY revenue DESC, buyer;",
+    "observe": "An appears with 30, followed by Mai with 21. Filtering total >= 20 in WHERE would discard both of Mai’s paid orders before they could be added.",
+    "question": "Which clause keeps only buyers whose combined paid revenue reaches 20?",
+    "choices": [
+      "ORDER BY revenue DESC",
+      "WHERE total >= 20",
+      "HAVING sum(total) >= 20"
+    ],
+    "correct": 2,
+    "why": "HAVING filters the grouped results. WHERE runs on individual input rows before SUM aggregates them.",
+    "source": "SQL filtering, grouping and aggregation"
+  },
+  {
+    "id": 2,
+    "title": "Read an index plan",
+    "summary": "Match a B-tree key order to a filter, sort and limit.",
+    "level": "Beginner",
+    "minutes": 12,
+    "explain": [
+      "A B-tree keeps index entries ordered by key. An index on (tenant_id, seq DESC) groups the entries for each tenant together and orders their sequence values within that group.",
+      "The planner chooses between available access paths using estimates. A tiny table may be cheaper to scan sequentially. Indexes also require storage and maintenance as rows change."
+    ],
+    "diagram": "tenant_id = 7 → seek to tenant 7’s range → 9907 → 9807 → 9707 → stop",
+    "predict": "If a query retrieves three recent rows for one tenant, what work can a matching index avoid?",
+    "steps": [
+      "Trace one tenant’s entries in the diagram.",
+      "Explain why a key ordered by tenant first can help this query stop after three results.",
+      "Identify the nodes in a hypothetical no-index plan and a matching index plan."
+    ],
+    "example": "-- Illustrative query against an events table.\nEXPLAIN SELECT tenant_id, seq\nFROM events\nWHERE tenant_id = 7\nORDER BY seq DESC\nLIMIT 3;\n-- Possible shapes: Limit → Sort → Seq Scan, or Limit → Index Scan.",
+    "observe": "A matching index can narrow the range to tenant 7 and supply the requested order without a separate sort. EXPLAIN shows the chosen plan and estimates. It can show an Index Only Scan when the planner chooses that access path.",
+    "question": "Which index best matches the illustrated query pattern?",
+    "choices": [
+      "(tenant_id, seq DESC)",
+      "(seq DESC)",
+      "(tenant_id)"
+    ],
+    "correct": 0,
+    "why": "The first key matches the equality filter and the second provides the required ordering within the matching tenant range.",
+    "source": "B-tree indexes, multicolumn key order and EXPLAIN"
+  },
+  {
+    "id": 3,
+    "title": "Follow a row through MVCC",
+    "summary": "Predict what concurrent readers see before and after a commit.",
+    "level": "Intermediate",
+    "minutes": 12,
+    "explain": [
+      "Multi-version concurrency control (MVCC) lets PostgreSQL keep multiple versions of a row. A snapshot determines which version a statement or transaction can see.",
+      "At READ COMMITTED, an ordinary SELECT starts with a new snapshot for each statement. At REPEATABLE READ, ordinary reads share the snapshot established by the transaction’s first non-transaction-control statement."
+    ],
+    "diagram": "A, writer:    build 70 ────────── commit\nB, reader:       sees 100           sees 70 at READ COMMITTED\n                                      or 100 in the same REPEATABLE READ snapshot",
+    "predict": "Can a plain reader see 100 while a writer in another transaction has changed the balance to 70?",
+    "steps": [
+      "Start with a committed balance of 100 and walk through the sequence as session B.",
+      "Read again after the writer commits. Compare READ COMMITTED with REPEATABLE READ.",
+      "Move B’s first read to after A’s commit. Recalculate what each isolation level sees."
+    ],
+    "example": "-- Session B uses this same read twice. Session A's timeline is illustrative.\n-- A leaves an update from 100 to 70 uncommitted before B's first read.\nSELECT balance FROM accounts WHERE id = 'A';\n-- A commits before B's second read.\nSELECT balance FROM accounts WHERE id = 'A';",
+    "observe": "B’s first snapshot sees 100. Its next READ COMMITTED statement sees 70 after A commits. If B stays in the same REPEATABLE READ transaction with the earlier snapshot, it continues to see 100.",
+    "question": "What does B’s second read see in the same REPEATABLE READ transaction?",
+    "choices": [
+      "70, because committed changes replace all versions immediately.",
+      "100, because the transaction already took its snapshot.",
+      "An uncommitted value from any writer."
+    ],
+    "correct": 1,
+    "why": "The earlier snapshot continues to choose the version of the row visible when it was established.",
+    "source": "MVCC snapshots and transaction isolation"
+  },
+  {
+    "id": 4,
+    "title": "See why vacuum needs time",
+    "summary": "Connect dead row versions, long-lived snapshots and reusable table space.",
+    "level": "Intermediate",
+    "minutes": 12,
+    "explain": [
+      "Updates and deletes can leave old row versions behind. Vacuum makes space from versions that are no longer needed available for reuse. Autovacuum schedules cleanup, and freezing old transaction IDs protects against wraparound.",
+      "A snapshot that can still see an old version prevents vacuum from cleaning up that version. Ordinary vacuum generally makes space reusable within the table, so the table’s file can stay the same size."
+    ],
+    "diagram": "UPDATE → old version + current version\n           ↓\nlast snapshot that needs old version ends → vacuum can reclaim its slot",
+    "predict": "If a transaction can still read a version removed by newer writes, can vacuum remove that version now?",
+    "steps": [
+      "Mark the current version and an earlier snapshot on the diagram.",
+      "Explain why an increase in estimated dead tuples might point to churn or a cleanup backlog.",
+      "Name a second signal you would look for before attributing the backlog to a long-lived snapshot."
+    ],
+    "example": "SELECT relname, n_live_tup, n_dead_tup, last_autovacuum\nFROM pg_stat_user_tables\nORDER BY n_dead_tup DESC;",
+    "observe": "n_live_tup and n_dead_tup are estimates. For a table with frequent updates, compare trends over time and look for an old transaction snapshot. A successful vacuum might reduce dead tuples while leaving the file size similar.",
+    "question": "Which action makes an old version eligible for cleanup if one snapshot still needs it?",
+    "choices": [
+      "Measure the size of the table file.",
+      "Recompute planner statistics.",
+      "End the transaction retaining that old snapshot."
+    ],
+    "correct": 2,
+    "why": "The end of the last relevant snapshot removes a visibility reason to preserve that row version. Vacuum can reclaim it when it next processes the table.",
+    "source": "Autovacuum, dead tuples, freezing and long snapshots"
+  },
+  {
+    "id": 5,
+    "title": "Identify a blocking transaction",
+    "summary": "Use a lock wait to connect a waiting session to the session holding the lock.",
+    "level": "Intermediate",
+    "minutes": 12,
+    "explain": [
+      "A row update holds locks until its transaction ends. Another session trying to update the same row can wait. An ordinary SELECT can still read a previously committed version of that row.",
+      "A deadlock needs a cycle of transactions waiting on one another. PostgreSQL detects the cycle and aborts one transaction so the other can proceed. A simple queue behind one lock holder has no cycle."
+    ],
+    "diagram": "A updates row 42 and keeps transaction open\nB updates row 42 → waits on A\nC reads row 42   → sees an appropriate committed version",
+    "predict": "While A holds the lock, what happens to B’s update and C’s ordinary read?",
+    "steps": [
+      "Trace which session has to wait in the diagram.",
+      "Read the example output as a directed edge from waiter to blocker.",
+      "Add a second row locked by B and imagine A needs that row. Identify the new cycle."
+    ],
+    "example": "SELECT pid, pg_blocking_pids(pid) AS blocked_by\nFROM pg_stat_activity\nWHERE wait_event_type = 'Lock';\n-- Example row: pid 321, blocked_by {123}.",
+    "observe": "In the sample, session 321 waits on session 123. The wait is not necessarily a deadlock. Look for a dependency back to the waiting session before you call it a cycle.",
+    "question": "What makes a deadlock different from a simple lock wait?",
+    "choices": [
+      "Transactions form a cycle of lock dependencies.",
+      "A row has more than one committed version.",
+      "A plain SELECT returns before an update commits."
+    ],
+    "correct": 0,
+    "why": "A one-way wait can finish when the blocker releases its lock. A cycle means none of the participants can proceed without intervention.",
+    "source": "Row locking, lock waits and deadlocks"
+  },
+  {
+    "id": 6,
+    "title": "Trace a commit through WAL",
+    "summary": "Follow write-ahead log records through durability, replay and recovery.",
+    "level": "Intermediate",
+    "minutes": 12,
+    "explain": [
+      "WAL records changes before corresponding data pages can be written to durable storage. With ordinary durable commit settings, a commit can succeed once its required WAL is durable, while changed pages remain in memory until a later write.",
+      "After a crash, recovery can replay WAL to restore changes. Streaming standbys also replay WAL. An LSN names a WAL position, and subtracting positions gives a byte distance."
+    ],
+    "diagram": "change page in memory → record change in WAL → flush required WAL → commit can succeed\n                                             └→ later page write or WAL replay",
+    "predict": "Can a committed change survive a crash if its data page has not yet been written to disk?",
+    "steps": [
+      "Mark where the write-ahead requirement applies in the diagram.",
+      "Compare the two sample log positions to see how WAL volume is measured.",
+      "Explain how the same WAL record could be durable on a standby and still await replay."
+    ],
+    "example": "SELECT pg_wal_lsn_diff('0/03000000', '0/02000000') AS wal_bytes;\n-- 16,777,216 bytes = 16 MiB",
+    "observe": "Durable WAL lets recovery reconstruct a committed change even if the data page was never flushed. The sample LSN difference measures bytes between positions. It does not count transactions or describe how long replay will take.",
+    "question": "With ordinary durable commit settings, what makes a committed change recoverable before its data page is flushed?",
+    "choices": [
+      "The row is still in the client’s memory.",
+      "The required WAL record is durable.",
+      "A new checkpoint has already rewritten the table."
+    ],
+    "correct": 1,
+    "why": "Recovery replays durable WAL. PostgreSQL need not write every dirty data page on each commit.",
+    "source": "Write-ahead logging, WAL positions and crash recovery"
+  }
+]

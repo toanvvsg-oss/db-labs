@@ -1,0 +1,776 @@
+[
+  {
+    "id": 1,
+    "title": "Locate a version on a PostgreSQL heap page",
+    "summary": "Inspect physical tuple addresses and see why they make poor identifiers.",
+    "minutes": 17,
+    "level": "Intermediate",
+    "mode": "pg",
+    "explain": [
+      "PostgreSQL groups heap tuples into fixed-size blocks. ctid is a tuple’s physical address, formatted as (block, slot). Rows retain a logical identity through primary-key values, even when an UPDATE changes their physical tuple address.",
+      "This lab records the block size and observes a tuple before and after updating it. Whether the replacement stays on the same block depends on free space and access patterns. Asking whether its ctid changes is useful even when it stays on that block."
+    ],
+    "nodes": [
+      "Heap relation",
+      "Block and slot",
+      "New version",
+      "Logical key"
+    ],
+    "states": [
+      {
+        "label": "Inspect",
+        "active": 0,
+        "detail": "A fixed-width fixture occupies multiple heap blocks."
+      },
+      {
+        "label": "Read address",
+        "active": 1,
+        "detail": "ctid splits into a block number and slot."
+      },
+      {
+        "label": "Update",
+        "active": 2,
+        "detail": "The replacement tuple gets its own address."
+      },
+      {
+        "label": "Resolve",
+        "active": 3,
+        "detail": "id = 1 continues to locate the row."
+      }
+    ],
+    "task": "Count rows by block using the provided query. Record the ctid of id 1 in B. In A, change only its payload. In B, record its new address, confirm the primary key stayed the same and compare the two ctids.",
+    "hint": "Use ctid::text and trim the parentheses before splitting on a comma. Use the primary key to find the replacement.",
+    "solution": "The old and new addresses differ. Their first component may be equal, so compare both block and slot.",
+    "experiment": "Use the block query to find the block with the most live tuples. Explain why different width payloads or free space can change packing.",
+    "reflect": "Why would a bookmark based on ctid become invalid even when the order’s primary key never changes?",
+    "question": "What observation follows from a different ctid with the same id?",
+    "choices": [
+      "The stored row version moved to a different slot or block.",
+      "The primary key changed invisibly.",
+      "The table must have been rebuilt."
+    ],
+    "correct": 0,
+    "why": "The identifier is logical and ctid is physical. A normal update writes a separate row version.",
+    "starter": {
+      "A": "SELECT current_setting('block_size')::integer AS bytes_per_block, pg_relation_size('heap_samples') AS heap_bytes;",
+      "B": "SELECT id, ctid FROM heap_samples WHERE id <= 3 ORDER BY id;"
+    },
+    "seed": "CREATE TABLE heap_samples (id integer PRIMARY KEY, payload text NOT NULL);\nINSERT INTO heap_samples SELECT n, repeat('a',180) FROM generate_series(1,3000) AS n;\nCREATE TABLE heap_positions (phase text PRIMARY KEY, address tid NOT NULL);",
+    "checkSql": "SELECT EXISTS (SELECT FROM heap_positions b, heap_positions a, heap_samples h WHERE b.phase='before' AND a.phase='after' AND h.id=1 AND h.payload=repeat('b',180) AND b.address<>a.address AND a.address=h.ctid);",
+    "commands": [
+      {
+        "session": "A",
+        "code": "SELECT split_part(trim(both '()' FROM ctid::text), ',', 1)::integer AS block, count(*) FROM heap_samples GROUP BY 1 ORDER BY block LIMIT 8;",
+        "note": "A relation spans several blocks. Each line is a count of visible rows, not all physical versions."
+      },
+      {
+        "session": "B",
+        "code": "INSERT INTO heap_positions SELECT 'before',ctid FROM heap_samples WHERE id=1 RETURNING *;",
+        "note": "Capture the current physical address."
+      },
+      {
+        "session": "A",
+        "code": "UPDATE heap_samples SET payload=repeat('b',180) WHERE id=1 RETURNING id,ctid;",
+        "note": "The logical key survives while a version gets a new address."
+      },
+      {
+        "session": "B",
+        "code": "INSERT INTO heap_positions SELECT 'after',ctid FROM heap_samples WHERE id=1 RETURNING *;",
+        "note": "The committed replacement now occupies this address."
+      },
+      {
+        "session": "B",
+        "code": "SELECT * FROM heap_positions ORDER BY CASE phase WHEN 'before' THEN 0 ELSE 1 END;",
+        "note": "Compare both address components."
+      }
+    ]
+  },
+  {
+    "id": 2,
+    "title": "Split a crowded B-tree leaf",
+    "summary": "Work an insertion trace with an explicit page-capacity model.",
+    "minutes": 14,
+    "level": "Intermediate",
+    "mode": "model",
+    "explain": [
+      "This visual model gives each leaf a capacity of four keys and splits an overflow into two keys on the left and the remaining keys on the right. Internal separators direct searches to the appropriate range. PostgreSQL’s real choices depend on bytes, tuple widths, insertion patterns and implementation rules.",
+      "Splitting an index leaf allocates space, moves entries and adds a parent downlink. A parent can also overflow. In PostgreSQL a range scan can follow sibling links after entering the first leaf; internal separators route the search rather than repeating every leaf key."
+    ],
+    "nodes": [
+      "Root",
+      "Leaf 10–40",
+      "New right leaf",
+      "Range scan"
+    ],
+    "states": [
+      {
+        "label": "Initial",
+        "active": 1,
+        "detail": "The root points at a leaf holding 10, 20, 30 and 40."
+      },
+      {
+        "label": "Insert 25",
+        "active": 1,
+        "detail": "The target leaf now needs five slots: 10, 20, 25, 30, 40."
+      },
+      {
+        "label": "Split",
+        "active": 2,
+        "detail": "The model leaves [10, 20] on the left and moves [25, 30, 40] to the right."
+      },
+      {
+        "label": "Route",
+        "active": 0,
+        "detail": "The root adds separator 25 and a right downlink."
+      },
+      {
+        "label": "Scan 20–30",
+        "active": 3,
+        "detail": "Enter the left leaf for 20, then follow its sibling link through 25 and 30."
+      }
+    ],
+    "task": "Pause before Split. Draw the two resulting leaves and calculate the separator after inserting 25. Walk the range query [20,30] and list the pages in order.",
+    "hint": "The first key on the right leaf is the separator in this model.",
+    "solution": "Left [10,20], right [25,30,40], separator 25. A search for 20 enters the left leaf and follows its right link to scan 25 and 30.",
+    "experiment": "Continue by inserting 50 then 60. The right leaf grows to five keys. Compute the new separator and update the root’s downlinks.",
+    "reflect": "Which structural work happens once at a split, and how might room reserved inside pages change its frequency?",
+    "question": "After the first split, which path finds 30 by equality?",
+    "choices": [
+      "Root → left leaf because 30 is above 25.",
+      "Root → right leaf because 30 is in the range starting at 25.",
+      "Both leaves must be scanned."
+    ],
+    "correct": 1,
+    "why": "The separator divides the ranges. The right child covers keys from 25 upward in this model."
+  },
+  {
+    "id": 3,
+    "title": "Merge overlapping LSM runs",
+    "summary": "Resolve newer values and tombstones while calculating compaction work.",
+    "minutes": 16,
+    "level": "Advanced",
+    "mode": "model",
+    "explain": [
+      "An LSM tree may accumulate immutable sorted runs. A read must find the newest visible result across runs. A delete is often represented as a tombstone until compaction can safely retire older values.",
+      "This model has two complete runs and no active snapshots or older files. Merge from a sorted iterator over each run, choose the newest record for equal keys, and discard a tombstone only when no older value remains outside the merge. Production compaction also tracks range overlap, snapshots and replication requirements."
+    ],
+    "nodes": [
+      "Read newest",
+      "Read older",
+      "Merge runs",
+      "Output run"
+    ],
+    "states": [
+      {
+        "label": "Newer run",
+        "active": 0,
+        "detail": "Generation 9: a=11, b=tombstone, d=4."
+      },
+      {
+        "label": "Older run",
+        "active": 1,
+        "detail": "Generation 8: a=10, b=20, c=30."
+      },
+      {
+        "label": "Compare",
+        "active": 2,
+        "detail": "Read six input records. The generation-9 values win for a and b."
+      },
+      {
+        "label": "Write",
+        "active": 3,
+        "detail": "Output a=11, c=30, d=4. In this closed model b’s tombstone can disappear."
+      }
+    ],
+    "task": "Before the merge, resolve point reads for a and b. Merge the two runs by key, then count input records, output records and how many old records the result superseded.",
+    "hint": "Treat the tombstone as a winning newer record. It means the key is absent even when you find an older value.",
+    "solution": "a resolves to 11 and b is absent. Six input records produce three outputs. The old a and b values are superseded; after the complete merge the b tombstone can be dropped.",
+    "experiment": "Add an untouched older run containing b=5. Explain why dropping the tombstone now could resurrect b.",
+    "reflect": "How does compaction reduce read work, and which new write work does it introduce?",
+    "question": "Which condition makes removing b’s tombstone safe in this model?",
+    "choices": [
+      "The old b value is in a colder run.",
+      "b was deleted at generation 9.",
+      "The merge removes every hidden b version and no retained snapshot needs it."
+    ],
+    "correct": 2,
+    "why": "The tombstone must cover all older b values that a future read could still encounter."
+  },
+  {
+    "id": 4,
+    "title": "Compare logical reads on two equivalent scans",
+    "summary": "Run the same PostgreSQL query twice and inspect shared buffer accounting.",
+    "minutes": 19,
+    "level": "Intermediate",
+    "mode": "pg",
+    "explain": [
+      "PostgreSQL’s buffer manager keeps disk blocks in shared buffers. EXPLAIN (ANALYZE, BUFFERS) reports shared hits when the block is already resident and shared reads when PostgreSQL brings it into shared buffers. An OS cache may satisfy a shared read, so a reported read is not necessarily a physical storage access.",
+      "The fixture is populated before you start, so even the first scan can show mostly hits. The two-session exercise compares the same plan and row count, records its shared blocks from structured plan output, and leaves cache warmth as an observation rather than a grading requirement."
+    ],
+    "nodes": [
+      "Query plan",
+      "Shared hit",
+      "Shared read",
+      "Second scan"
+    ],
+    "states": [
+      {
+        "label": "Execute",
+        "active": 0,
+        "detail": "The captured plan executes a sequential aggregate over the same relation."
+      },
+      {
+        "label": "Hit",
+        "active": 1,
+        "detail": "The buffer manager finds a resident block."
+      },
+      {
+        "label": "Read",
+        "active": 2,
+        "detail": "A miss needs a block from the kernel, which might already cache it."
+      },
+      {
+        "label": "Repeat",
+        "active": 3,
+        "detail": "The next session shares PostgreSQL’s buffers."
+      }
+    ],
+    "task": "Capture one sequential scan in A using cache_capture('first'), then have B capture the same scan under label 'second'. Compare the number of rows at the child node and shared hits/reads at the root.",
+    "hint": "The saved plan is JSON. Use plan #>> '{0,Plan,Shared Hit Blocks}' to read a counter and plan #>> '{0,Plan,Plans,0,Actual Rows}' for the child’s row count.",
+    "solution": "Both scans visit the same 4,000 rows. Their hit/read split may differ, or both may already be warm. Root buffer counters include work by child nodes.",
+    "experiment": "Compare an EXPLAIN without ANALYZE with the recorded execution. Which fields disappear when the database does not run the query?",
+    "reflect": "Why is server shared-buffer accounting insufficient to infer latency on the storage device?",
+    "question": "What does a shared read measure?",
+    "choices": [
+      "A PostgreSQL shared-buffer miss where the OS may still provide the block from cache.",
+      "A guaranteed read from physical disk.",
+      "A cache operation limited to the current connection."
+    ],
+    "correct": 0,
+    "why": "PostgreSQL’s buffers and the OS page cache sit at different layers.",
+    "seed": "CREATE TABLE cache_rows (id integer PRIMARY KEY, payload text NOT NULL);\nINSERT INTO cache_rows SELECT n, repeat('c',200) FROM generate_series(1,4000) AS n;\nANALYZE cache_rows;\nCREATE TABLE cache_samples (label text PRIMARY KEY, plan jsonb NOT NULL);\nCREATE FUNCTION cache_capture(p_label text) RETURNS jsonb LANGUAGE plpgsql AS $$\nDECLARE captured jsonb;\nBEGIN\n  EXECUTE 'EXPLAIN (ANALYZE, BUFFERS, FORMAT JSON) SELECT sum(length(payload)) FROM cache_rows' INTO captured;\n  INSERT INTO cache_samples VALUES (p_label, captured);\n  RETURN captured;\nEND $$;",
+    "checkSql": "SELECT count(*)=2 AND coalesce(bool_and((plan #>> '{0,Plan,Plans,0,Actual Rows}')::int=4000 AND (plan #>> '{0,Plan,Shared Hit Blocks}')::int+(plan #>> '{0,Plan,Shared Read Blocks}')::int>0), false) FROM cache_samples WHERE label IN ('first','second');",
+    "starter": {
+      "A": "EXPLAIN SELECT sum(length(payload)) FROM cache_rows;",
+      "B": "SELECT COUNT(*) FROM cache_rows;"
+    },
+    "commands": [
+      {
+        "session": "A",
+        "code": "SELECT cache_capture('first');",
+        "note": "The helper runs the scan and saves its execution plan. The fixture may already be in shared buffers."
+      },
+      {
+        "session": "B",
+        "code": "SELECT cache_capture('second');",
+        "note": "Replay the same scan from an independent session."
+      },
+      {
+        "session": "B",
+        "code": "SELECT label, plan #>> '{0,Plan,Shared Hit Blocks}' AS hits, plan #>> '{0,Plan,Shared Read Blocks}' AS reads, plan #>> '{0,Plan,Plans,0,Actual Rows}' AS scanned FROM cache_samples ORDER BY label;",
+        "note": "Compare two similarly shaped execution plans without assuming the first scan was cold."
+      }
+    ]
+  },
+  {
+    "id": 5,
+    "title": "Replay a crash from a checkpoint",
+    "summary": "Use a durable WAL boundary to work out what survives a restart.",
+    "minutes": 15,
+    "level": "Intermediate",
+    "mode": "model",
+    "explain": [
+      "This model starts from a saved checkpoint with two values. WAL after the checkpoint contains a change and durable commit for transaction A, a durable change for B, and a B commit record beyond the crash’s durable boundary. Recovery uses durable WAL from the checkpoint redo position.",
+      "PostgreSQL can redo page-level operations even for work without a surviving commit record. Transaction visibility depends on commit status. The exercise models rows visible after restart, an abstraction over physical redo, status tracking and later cleanup."
+    ],
+    "nodes": [
+      "Checkpoint",
+      "Durable log",
+      "Lost log tail",
+      "Visible rows"
+    ],
+    "states": [
+      {
+        "label": "Checkpoint",
+        "active": 0,
+        "detail": "Saved values: x=5, y=8. Follow WAL from LSN 00."
+      },
+      {
+        "label": "Through 30",
+        "active": 1,
+        "detail": "LSN 10 A changes x to 7; 20 A commits; 30 B changes y to 9. All are durable."
+      },
+      {
+        "label": "Power loss",
+        "active": 2,
+        "detail": "LSN 40 B commits in the volatile tail. Durable WAL stops at 30."
+      },
+      {
+        "label": "Recover",
+        "active": 3,
+        "detail": "A is committed and x=7 is visible. B has no durable commit, so y=8 remains visible."
+      }
+    ],
+    "task": "Trace records 10, 20, 30 and 40. Draw the durable boundary and reconstruct visible x and y. Explain how physical redo may act on B while its new value stays invisible.",
+    "hint": "Mark which transactions have durable commit records separately from the WAL records that modify pages.",
+    "solution": "Visible x=7 and y=8. WAL can redo B’s physical modification, but without a surviving commit B’s tuple version cannot become committed-visible.",
+    "experiment": "Move the durable boundary to 40 and reconstruct the results again. Then move it to 10 and identify which transaction outcome changes.",
+    "reflect": "Why should client ACK and transaction commit be tracked separately when tracing a crash?",
+    "question": "Which fact decides whether y=9 is visible after the modeled crash?",
+    "choices": [
+      "Its data-change WAL record was durable.",
+      "B’s commit record did not survive the durable boundary.",
+      "The checkpoint has the latest wall-clock timestamp."
+    ],
+    "correct": 1,
+    "why": "The data-change record and the commit record serve different purposes. B’s recorded data change alone does not make it visible."
+  },
+  {
+    "id": 6,
+    "title": "Compare a snapshot with a later transaction ID",
+    "summary": "Inspect real snapshot metadata before and after another session commits.",
+    "minutes": 22,
+    "level": "Advanced",
+    "mode": "pg",
+    "explain": [
+      "PostgreSQL snapshots record a transaction-ID horizon and transactions still in progress. pg_current_snapshot() exposes the active snapshot. pg_visible_in_snapshot checks an xid8 against that snapshot’s horizon; it does not independently check whether a transaction committed or whether a particular row is visible.",
+      "Session A captures its REPEATABLE READ snapshot before B allocates its top-level transaction ID. B stores that ID inside a transaction that commits. A’s pinned view excludes the row. Its later statement can read the row and compare that committed transaction ID against both snapshots."
+    ],
+    "nodes": [
+      "A captures",
+      "B gets XID",
+      "B commits",
+      "A compares"
+    ],
+    "states": [
+      {
+        "label": "Capture",
+        "active": 0,
+        "detail": "The saved snapshot predates B’s transaction ID."
+      },
+      {
+        "label": "Allocate",
+        "active": 1,
+        "detail": "B places its own top-level xid8 in the row."
+      },
+      {
+        "label": "Commit",
+        "active": 2,
+        "detail": "The row is committed. A’s existing snapshot still excludes it."
+      },
+      {
+        "label": "Compare",
+        "active": 3,
+        "detail": "A’s new snapshot can see the row and the two horizons can be contrasted."
+      }
+    ],
+    "task": "In A, begin REPEATABLE READ and persist its current snapshot in snapshot_marks. In B, insert a row with pg_current_xact_id() and commit. Use A to read the row before and after ending its transaction. Confirm B’s xid is outside the saved snapshot and visible in a fresh one.",
+    "hint": "Use pg_visible_in_snapshot(xid, captured) and pg_visible_in_snapshot(xid, pg_current_snapshot()) from a fresh statement after A commits.",
+    "solution": "The pinned A query returns zero rows. A’s later statement sees the committed row and reports false for the old snapshot, true for the current snapshot.",
+    "experiment": "Read pg_snapshot_xmin and pg_snapshot_xmax from your saved snapshot and place B’s xid relative to xmax. Discuss what an in-progress xid between these bounds would require you to check.",
+    "reflect": "What further facts does PostgreSQL need to decide whether a specific tuple is visible?",
+    "question": "If a committed top-level B transaction’s xid is greater than or equal to the saved snapshot xmax, what does the old snapshot conclude?",
+    "choices": [
+      "The transaction is in every snapshot.",
+      "The row cannot exist physically.",
+      "That transaction is outside the old snapshot."
+    ],
+    "correct": 2,
+    "why": "xmax is the upper visibility boundary. Later transaction IDs cannot be visible to that snapshot.",
+    "seed": "CREATE TABLE snapshot_marks (label text PRIMARY KEY, captured pg_snapshot NOT NULL);\nCREATE TABLE snapshot_rows (id integer PRIMARY KEY, writer xid8 NOT NULL);",
+    "checkSql": "SELECT EXISTS (SELECT FROM snapshot_marks m CROSS JOIN snapshot_rows r WHERE m.label='pinned' AND r.id=1 AND NOT pg_visible_in_snapshot(r.writer,m.captured) AND pg_visible_in_snapshot(r.writer,pg_current_snapshot()));",
+    "starter": {
+      "A": "SELECT pg_current_snapshot();",
+      "B": "SELECT * FROM snapshot_rows;"
+    },
+    "commands": [
+      {
+        "session": "A",
+        "code": "BEGIN ISOLATION LEVEL REPEATABLE READ;",
+        "note": "The transaction will pin a snapshot on its first data statement."
+      },
+      {
+        "session": "A",
+        "code": "INSERT INTO snapshot_marks VALUES ('pinned', pg_current_snapshot()) RETURNING *;",
+        "note": "Persist A’s snapshot so it can be inspected after commit."
+      },
+      {
+        "session": "B",
+        "code": "BEGIN;",
+        "note": "Start an independent writer after A has captured its view."
+      },
+      {
+        "session": "B",
+        "code": "INSERT INTO snapshot_rows VALUES (1, pg_current_xact_id()) RETURNING *;",
+        "note": "Save B’s top-level transaction ID in the row it writes."
+      },
+      {
+        "session": "B",
+        "code": "COMMIT;",
+        "note": "The row is now committed."
+      },
+      {
+        "session": "A",
+        "code": "SELECT * FROM snapshot_rows;",
+        "note": "A’s old snapshot still cannot see the row."
+      },
+      {
+        "session": "A",
+        "code": "COMMIT;",
+        "note": "End the pinned snapshot; the saved description is now committed."
+      },
+      {
+        "session": "A",
+        "code": "SELECT writer, pg_snapshot_xmax(captured) AS old_xmax, pg_visible_in_snapshot(writer,captured) AS seen_then, pg_visible_in_snapshot(writer,pg_current_snapshot()) AS seen_now FROM snapshot_marks CROSS JOIN snapshot_rows;",
+        "note": "Contrast the same B xid under two snapshots."
+      }
+    ]
+  },
+  {
+    "id": 7,
+    "title": "Detect a deadlock from a wait-for graph",
+    "summary": "Build a cycle, choose a recovery outcome and prevent it by ordering locks.",
+    "minutes": 15,
+    "level": "Intermediate",
+    "mode": "model",
+    "explain": [
+      "A wait-for graph draws a directed edge from a waiter to the transaction blocking it. One edge is ordinary blocking. A cycle means each participant needs another one to release a lock before any can finish.",
+      "This model uses two conflicting row locks and selects B as the victim to show the consequences. An actual PostgreSQL deadlock raises SQLSTATE 40P01 in one transaction. The victim can vary; the application must discard its transaction state and retry the whole unit if retry is appropriate."
+    ],
+    "nodes": [
+      "A holds row 1",
+      "B holds row 2",
+      "Waiting cycle",
+      "Release"
+    ],
+    "states": [
+      {
+        "label": "First locks",
+        "active": 0,
+        "detail": "A locks row 1. B locks row 2."
+      },
+      {
+        "label": "A requests 2",
+        "active": 1,
+        "detail": "A waits for B. The graph has the edge A → B only."
+      },
+      {
+        "label": "B requests 1",
+        "active": 2,
+        "detail": "B waits for A. Now A → B → A forms a cycle."
+      },
+      {
+        "label": "Abort B",
+        "active": 3,
+        "detail": "The model aborts B, releases row 2 and allows A to continue."
+      }
+    ],
+    "task": "After each request, draw the wait-for graph. Name the first step with a cycle. Design an equivalent schedule where both transactions lock rows in ascending order.",
+    "hint": "Every arrow points from a waiting transaction to the owner of a needed row.",
+    "solution": "The cycle starts when B tries row 1 while holding row 2. If both start by locking row 1, one waits before acquiring row 2, allowing the holder to finish without waiting on that transaction.",
+    "experiment": "Add transaction C holding row 3; let A wait for B, B for C, and C for A. Identify one possible victim and trace which arrows can clear.",
+    "reflect": "Why should a retry repeat earlier reads and decisions after a deadlock abort?",
+    "question": "When does the model first deadlock?",
+    "choices": [
+      "When A and B each wait on a lock held by the other.",
+      "As soon as A first requests a row locked by B.",
+      "When the two transactions touch different rows."
+    ],
+    "correct": 0,
+    "why": "A single wait can resolve when the holder commits. The second wait creates a cycle."
+  },
+  {
+    "id": 8,
+    "title": "Reproduce write skew with two snapshots",
+    "summary": "Break a cross-row invariant under concurrent REPEATABLE READ writes.",
+    "minutes": 23,
+    "level": "Advanced",
+    "mode": "pg",
+    "explain": [
+      "Two doctors are on call. The invariant requires at least one doctor to stay on duty. Each transaction checks the count, then takes its own doctor off call only if another one is available.",
+      "PostgreSQL REPEATABLE READ gives each transaction a fixed snapshot. Both transactions can observe two doctors and update separate rows. Neither attempts to update the other’s row, so both can commit and the invariant can fail. This is write skew.",
+      "The task deliberately produces that failure in an isolated fixture. A real application can use SERIALIZABLE with retry handling or coordinate the decision on a shared lock acquired before a fresh read."
+    ],
+    "nodes": [
+      "Two on call",
+      "Two snapshots",
+      "Disjoint writes",
+      "Zero on call"
+    ],
+    "states": [
+      {
+        "label": "Start",
+        "active": 0,
+        "detail": "Ari and Bea are on duty."
+      },
+      {
+        "label": "Read both",
+        "active": 1,
+        "detail": "Both independent transactions pin snapshots showing two doctors."
+      },
+      {
+        "label": "Write",
+        "active": 2,
+        "detail": "Each updates its own row based on the old snapshot."
+      },
+      {
+        "label": "Commit both",
+        "active": 3,
+        "detail": "Neither change conflicts at the row-write level. The combined outcome violates the rule."
+      }
+    ],
+    "task": "Start REPEATABLE READ in A and B, have each record its count while both doctors are still on call, then turn Ari off in A and Bea off in B. Commit both, query the remaining doctor count and explain how the condition could hold in both transactions.",
+    "hint": "Keep the writes on distinct rows. Record counts with INSERT INTO skew_reads SELECT 'A' or 'B', count(*) … WHERE on_call RETURNING *.",
+    "solution": "Both snapshots read two on-call doctors. The two independent updates commit and a fresh read returns zero. Snapshot isolation did not serialize the cross-row decision.",
+    "experiment": "Reset and reason through the same schedule under SERIALIZABLE. Identify the read/write dependencies and account for the need to retry an aborted transaction with a fresh snapshot.",
+    "reflect": "What needs protection here: a particular row or the decision based on both rows?",
+    "question": "Why can both updates commit under REPEATABLE READ?",
+    "choices": [
+      "The check of two doctors is evaluated at the end of both transactions.",
+      "The transactions read from stable snapshots and update disjoint rows.",
+      "REPEATABLE READ makes all data invisible to other sessions permanently."
+    ],
+    "correct": 1,
+    "why": "Each transaction can use the same valid-looking old state without competing to update the same row.",
+    "seed": "CREATE TABLE skew_doctors (name text PRIMARY KEY, on_call boolean NOT NULL);\nINSERT INTO skew_doctors VALUES ('Ari',true), ('Bea',true);\nCREATE TABLE skew_reads (worker text PRIMARY KEY, seen bigint NOT NULL);",
+    "checkSql": "SELECT (SELECT count(*)=2 AND count(*) FILTER (WHERE on_call)=0 FROM skew_doctors) AND (SELECT count(*)=2 AND min(seen)=2 AND max(seen)=2 FROM skew_reads WHERE worker IN ('A','B'));",
+    "starter": {
+      "A": "SELECT * FROM skew_doctors ORDER BY name;",
+      "B": "SELECT count(*) FROM skew_doctors WHERE on_call;"
+    },
+    "commands": [
+      {
+        "session": "A",
+        "code": "BEGIN ISOLATION LEVEL REPEATABLE READ;",
+        "note": "A is about to record its snapshot."
+      },
+      {
+        "session": "B",
+        "code": "BEGIN ISOLATION LEVEL REPEATABLE READ;",
+        "note": "B will work from its own snapshot."
+      },
+      {
+        "session": "A",
+        "code": "INSERT INTO skew_reads SELECT 'A',count(*) FROM skew_doctors WHERE on_call RETURNING *;",
+        "note": "The count is two."
+      },
+      {
+        "session": "B",
+        "code": "INSERT INTO skew_reads SELECT 'B',count(*) FROM skew_doctors WHERE on_call RETURNING *;",
+        "note": "This count is also two."
+      },
+      {
+        "session": "A",
+        "code": "UPDATE skew_doctors SET on_call=false WHERE name='Ari' AND (SELECT count(*) FROM skew_doctors WHERE on_call)>1 RETURNING *;",
+        "note": "The predicate holds in A’s snapshot."
+      },
+      {
+        "session": "B",
+        "code": "UPDATE skew_doctors SET on_call=false WHERE name='Bea' AND (SELECT count(*) FROM skew_doctors WHERE on_call)>1 RETURNING *;",
+        "note": "The predicate still holds in B’s snapshot."
+      },
+      {
+        "session": "A",
+        "code": "COMMIT;",
+        "note": "Make Ari’s change durable."
+      },
+      {
+        "session": "B",
+        "code": "COMMIT;",
+        "note": "Make Bea’s disjoint change durable."
+      },
+      {
+        "session": "A",
+        "code": "SELECT count(*) AS on_duty FROM skew_doctors WHERE on_call;",
+        "note": "The cross-row invariant has been violated."
+      }
+    ]
+  },
+  {
+    "id": 9,
+    "title": "Measure bloat before and after a rewrite",
+    "summary": "Distinguish reusable heap space from a smaller relation file.",
+    "minutes": 20,
+    "level": "Intermediate",
+    "mode": "pg",
+    "explain": [
+      "Deleting rows creates dead tuples that can become reusable when no snapshot still needs them. Ordinary VACUUM usually leaves a sparsely populated page in the relation if a live row still occupies it. pg_relation_size reports allocated bytes for the main relation, so many free slots can still count toward that number.",
+      "VACUUM FULL rewrites the table and requires an ACCESS EXCLUSIVE lock. This works here because both terminals avoid holding open transactions. The lab retains evenly spaced rows to keep occupied pages scattered before rewriting. Compare the same heap footprint before deleting, after ordinary vacuum, and after the rewrite."
+    ],
+    "nodes": [
+      "Full heap",
+      "Scattered survivors",
+      "Reusable space",
+      "Compact heap"
+    ],
+    "states": [
+      {
+        "label": "Measure",
+        "active": 0,
+        "detail": "The original heap holds 8,000 rows."
+      },
+      {
+        "label": "Delete 90%",
+        "active": 1,
+        "detail": "One survivor out of every ten rows remains."
+      },
+      {
+        "label": "Vacuum",
+        "active": 2,
+        "detail": "Free space can be reused while surviving tuples still occupy many pages."
+      },
+      {
+        "label": "Rewrite",
+        "active": 3,
+        "detail": "The rewrite packs surviving tuples into fewer blocks."
+      }
+    ],
+    "task": "Record the original size in B. In A, remove nine out of ten rows and run ordinary VACUUM. Record the post-vacuum size in B. In A, run standalone VACUUM FULL. Record the rewritten size and explain the difference.",
+    "hint": "Use pg_relation_size('bloat_items') for all three samples. Leave both sessions outside explicit transactions when vacuuming.",
+    "solution": "There are 800 surviving rows at both maintenance stages. A rewrite should compact the heap to less than half its post-vacuum size in this fixture. Ordinary vacuum can make slots reusable without returning most file space.",
+    "experiment": "Compare pg_relation_size with pg_total_relation_size for the same table and explain which auxiliary files add bytes.",
+    "reflect": "When might space that is reusable inside a relation be preferable to a blocking rewrite?",
+    "question": "Why can plain VACUUM preserve nearly the original file length after a large delete?",
+    "choices": [
+      "PostgreSQL cannot reuse freed tuple slots.",
+      "VACUUM FULL changes the block size.",
+      "Live tuples scattered throughout the heap can keep most pages allocated."
+    ],
+    "correct": 2,
+    "why": "Reclaiming space for reuse and packing live tuples into a smaller file are separate operations.",
+    "seed": "CREATE TABLE bloat_items (id integer PRIMARY KEY, payload text NOT NULL) WITH (autovacuum_enabled=false);\nINSERT INTO bloat_items SELECT n, repeat('p',180) FROM generate_series(1,8000) AS n;\nCREATE TABLE bloat_sizes (phase text PRIMARY KEY, bytes bigint NOT NULL);",
+    "checkSql": "SELECT (SELECT count(*)=800 FROM bloat_items) AND EXISTS (SELECT FROM bloat_sizes a,bloat_sizes v,bloat_sizes r WHERE a.phase='original' AND v.phase='plain' AND r.phase='rewritten' AND v.bytes>r.bytes*2 AND a.bytes>r.bytes*2);",
+    "starter": {
+      "A": "SELECT count(*) FROM bloat_items;",
+      "B": "SELECT pg_relation_size('bloat_items') AS heap_bytes;"
+    },
+    "commands": [
+      {
+        "session": "B",
+        "code": "INSERT INTO bloat_sizes VALUES ('original',pg_relation_size('bloat_items')) RETURNING *;",
+        "note": "Measure the original heap."
+      },
+      {
+        "session": "A",
+        "code": "DELETE FROM bloat_items WHERE id % 10 <> 0;",
+        "note": "Delete nine of every ten rows inside the disposable fixture."
+      },
+      {
+        "session": "A",
+        "code": "VACUUM (ANALYZE) bloat_items;",
+        "note": "Vacuum independently to free dead-tuple space."
+      },
+      {
+        "session": "B",
+        "code": "INSERT INTO bloat_sizes VALUES ('plain',pg_relation_size('bloat_items')) RETURNING *;",
+        "note": "Record the bytes still allocated after ordinary vacuum."
+      },
+      {
+        "session": "A",
+        "code": "VACUUM (FULL, ANALYZE) bloat_items;",
+        "note": "Rewrite the table alone, with both terminals outside transactions."
+      },
+      {
+        "session": "B",
+        "code": "INSERT INTO bloat_sizes VALUES ('rewritten',pg_relation_size('bloat_items')) RETURNING *;",
+        "note": "Record the compacted size."
+      },
+      {
+        "session": "B",
+        "code": "SELECT *, pg_size_pretty(bytes) AS pretty FROM bloat_sizes ORDER BY CASE phase WHEN 'original' THEN 0 WHEN 'plain' THEN 1 ELSE 2 END;",
+        "note": "The rewrite should substantially reduce allocated heap bytes."
+      }
+    ]
+  },
+  {
+    "id": 10,
+    "title": "Refresh planner estimates after a distribution shift",
+    "summary": "Create stale statistics, compare estimates to actuals and run ANALYZE.",
+    "minutes": 21,
+    "level": "Advanced",
+    "mode": "pg",
+    "explain": [
+      "The optimizer estimates selectivity from statistics collected by ANALYZE, and uses those estimates when costing scans and joins. A logical data change can make the estimated match count drift from the true one until statistics refresh.",
+      "The fixture starts with 100 priority rows and 9,900 ordinary rows. Changing 9,000 rows from ordinary to priority makes the query return 9,100 rows. The lab disables autovacuum for the fixture so the estimate stays stale until your manual ANALYZE."
+    ],
+    "nodes": [
+      "Rare value",
+      "Shift distribution",
+      "Stale plan",
+      "Fresh estimate"
+    ],
+    "states": [
+      {
+        "label": "Seed stats",
+        "active": 0,
+        "detail": "Priority represents about 1% of rows."
+      },
+      {
+        "label": "Update",
+        "active": 1,
+        "detail": "Priority now represents 91%."
+      },
+      {
+        "label": "Estimate",
+        "active": 2,
+        "detail": "EXPLAIN still uses the old distribution until statistics refresh."
+      },
+      {
+        "label": "Analyze",
+        "active": 3,
+        "detail": "The estimate reflects the new distribution. Plan choice can change."
+      }
+    ],
+    "task": "Change ids 1001 through 10000 to priority in A. Compare EXPLAIN (ANALYZE, BUFFERS) with actual rows from B while statistics are stale. Capture that estimate, run ANALYZE in A, and capture the fresh estimate in B.",
+    "hint": "Use planner_capture('stale') and planner_capture('fresh') to store root Plan Rows and Actual Rows from real execution plans.",
+    "solution": "Both executions read 9,100 matching rows. The old estimate is small and the fresh one approaches the real count. The scans may change; the check tests estimates, not a specific scan type.",
+    "experiment": "Query pg_stats for the category column and compare most_common_vals and most_common_freqs before and after ANALYZE.",
+    "reflect": "Why can stale row counts lead PostgreSQL to choose an inefficient access path, even if every query still returns correct results?",
+    "question": "Which measurement proves the estimate improved?",
+    "choices": [
+      "Actual row count changes from 100 to 9,100 after ANALYZE.",
+      "The absolute difference between Plan Rows and Actual Rows decreases.",
+      "Planner estimates exactly equal execution durations."
+    ],
+    "correct": 1,
+    "why": "ANALYZE updates metadata. It does not change which rows satisfy the query.",
+    "seed": "CREATE TABLE planner_items (id integer PRIMARY KEY, category text NOT NULL) WITH (autovacuum_enabled=false);\nINSERT INTO planner_items SELECT n, CASE WHEN n<=100 THEN 'priority' ELSE 'ordinary' END FROM generate_series(1,10000) AS n;\nCREATE INDEX ON planner_items(category);\nANALYZE planner_items;\nCREATE TABLE planner_evidence (phase text PRIMARY KEY, estimate integer NOT NULL, actual integer NOT NULL);\nCREATE FUNCTION planner_capture(p_phase text) RETURNS TABLE (estimate integer, actual integer) LANGUAGE plpgsql AS $$\nDECLARE captured jsonb;\nBEGIN\n  EXECUTE 'EXPLAIN (ANALYZE, FORMAT JSON) SELECT id FROM planner_items WHERE category = ''priority''' INTO captured;\n  RETURN QUERY INSERT INTO planner_evidence VALUES (p_phase, (captured #>> '{0,Plan,Plan Rows}')::integer, (captured #>> '{0,Plan,Actual Rows}')::integer) RETURNING planner_evidence.estimate, planner_evidence.actual;\nEND $$;",
+    "checkSql": "SELECT EXISTS (SELECT FROM planner_evidence s,planner_evidence f WHERE s.phase='stale' AND f.phase='fresh' AND s.actual=9100 AND f.actual=9100 AND s.estimate<500 AND f.estimate>8500);",
+    "starter": {
+      "A": "EXPLAIN SELECT id FROM planner_items WHERE category = 'priority';",
+      "B": "SELECT category,count(*) FROM planner_items GROUP BY category;"
+    },
+    "commands": [
+      {
+        "session": "A",
+        "code": "EXPLAIN (ANALYZE, BUFFERS) SELECT id FROM planner_items WHERE category = 'priority';",
+        "note": "Before the data change, estimate and actual should be close to 100."
+      },
+      {
+        "session": "A",
+        "code": "UPDATE planner_items SET category='priority' WHERE id>=1001;",
+        "note": "Now 9,100 rows match, but stats are still stale."
+      },
+      {
+        "session": "B",
+        "code": "SELECT * FROM planner_capture('stale');",
+        "note": "The plan’s actual rows remain correct while its estimate is far too low."
+      },
+      {
+        "session": "A",
+        "code": "ANALYZE planner_items;",
+        "note": "Refresh sample statistics after the committed workload change."
+      },
+      {
+        "session": "B",
+        "code": "SELECT * FROM planner_capture('fresh');",
+        "note": "Compare the fresh estimate against the unchanged actual count."
+      },
+      {
+        "session": "B",
+        "code": "EXPLAIN (ANALYZE, BUFFERS) SELECT id FROM planner_items WHERE category = 'priority';",
+        "note": "Inspect plan shape as well as row counts."
+      }
+    ]
+  }
+]

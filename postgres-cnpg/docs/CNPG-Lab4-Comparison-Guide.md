@@ -11,7 +11,7 @@
 | Architecture | 16-Thread Workload | Write Throughput | Avg Commit Latency | Hard-Kill Failover Impact | Blast Radius | Cross-Shard ACID |
 | :--- | :--- | :---: | :---: | :--- | :--- | :--- |
 | **Single CNPG (`pg-lab`, 3 nodes, sync `any 1`)** | `pgbench` 16c / single-row `INSERT` | **~1,023 – 1,046 TPS** | `15.64 ms` | `2.17s` – `17.62s` RTO (all writes pause briefly) | 100% of writers pause briefly | Full single-DB ACID |
-| **CNPG + Redpanda + Micro-Batch `COPY` (2k/batch)** | 100k events (`events_ingest`) | **68,583 rows/s (E2E)** / **179,416 rows/s (DB-only)** | Batched (`~11 ms/2k rows`) | Decoupled (Redpanda buffers during DB failover) | Buffered at broker | Eventual between broker & DB |
+| **CNPG + Redpanda + Micro-Batch `COPY` (2k/batch)** | 100k events (`events_ingest`) | **68,583 rows/s (consumer through commit)** / **179,416 rows/s (DB-only)** | Batched (`~11 ms/2k rows`) | Decoupled (Redpanda buffers during DB failover) | Buffered at broker | Eventual between broker & DB |
 | **2-Shard CNPG (`pg-shard-1` + `pg-shard-2`, sync `any 1`)** | 16 Python threads (8/shard, 1-row ACID) | **1,753.2 TPS** (`877.5 + 875.7`) | **`9.08 ms`** | **`16.53s`** RTO on killed shard (`82` errs); **`0` errs on healthy shard** | **50%** (`13,797` writes on Shard 2 untouched) | **No** (app-routed) |
 | **3-Node CockroachDB (`v24.3.6`, Raft)** | 16 Python threads (identical 1-row ACID) | **2,486.2 TPS** | **`6.42 ms`** | Only **`11` errs** across 8 writers; **`10.26s`** full 3/3 recovery | Partial (only ranges led by killed node briefly pause) | **Yes** (serializable Raft + 2PC) |
 

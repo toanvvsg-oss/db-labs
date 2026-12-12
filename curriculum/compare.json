@@ -1,0 +1,272 @@
+[
+  {
+    "id": 1,
+    "title": "Compare three ways to read the latest five",
+    "summary": "Separate ordered index work, row fetches and network range fan-out.",
+    "minutes": 16,
+    "level": "Intermediate",
+    "mode": "model",
+    "explain": [
+      "Assume 100 tenants with 100 events each. Events arrive in round-robin tenant order. Fetch seq and payload for the newest five events of tenant 7. The keys are unique within each tenant. This is a simplified model, not three recorded execution plans.",
+      "PostgreSQL can use a compound B-tree and fetch heap tuples. MongoDB can use a compound index and fetch documents. CockroachDB can scan an ordered SQL index span. If the span crosses ranges, it may contact more than one range, depending on placement and the chosen scan.",
+      "The model counts one candidate visit per inspected ordered index entry, one base fetch per returned payload when the index does not supply it, and one network contact per distinct remote range touched. Engines also do visibility, storage and executor work beyond those counters."
+    ],
+    "nodes": [
+      "10,000 events",
+      "Tenant range",
+      "Base payload",
+      "Return five"
+    ],
+    "states": [
+      {
+        "label": "No matching key",
+        "active": 0,
+        "detail": "A full scan inspects 10,000 events, filters to 100 and chooses five."
+      },
+      {
+        "label": "Ordered keys",
+        "active": 1,
+        "detail": "Seek to tenant 7 and take the five newest ordered keys."
+      },
+      {
+        "label": "Get payload",
+        "active": 2,
+        "detail": "A noncovering path needs up to five base heap, document or primary-index fetches in this model."
+      },
+      {
+        "label": "Covering path",
+        "active": 3,
+        "detail": "If the selected fields are in the index, the path can avoid those fetches subject to engine-specific conditions."
+      }
+    ],
+    "task": "Compare a full scan, a compound ordered scan, and a covering scan. Count model candidate visits and base-payload fetches. Then split tenant 7’s latest keys across two modeled ranges and count the remote ranges contacted if both are remote.",
+    "hint": "Use key order tenant ascending, sequence descending. A range boundary affects distribution, not whether the index supplies sequence order.",
+    "solution": "Full scan visits 10,000 base records. The ordered path examines five model keys and fetches five payloads. The covering path examines five keys and supplies all output fields. The distributed split contacts two remote ranges if the first five keys span both. PostgreSQL index-only scans may still visit the heap for visibility, MongoDB coverage needs all returned fields in the index, and CockroachDB may need an index join if payload is absent.",
+    "experiment": "Change the projection to only tenant and seq. Explain which coverage obstacles disappear and which PostgreSQL visibility work could remain.",
+    "reflect": "Which counter lets you distinguish a narrower lookup from a reduction in remote fan-out?",
+    "question": "All three plans acquire the same five keys through a matching index. What can still differ?",
+    "choices": [
+      "Index order must reverse between PostgreSQL and MongoDB.",
+      "The need for base-row fetches, visibility checks and remote range contacts.",
+      "The logical result must have more entries in the distributed engine."
+    ],
+    "correct": 1,
+    "why": "An equal logical result and similar search order leave room for different visibility, fetch and distribution costs."
+  },
+  {
+    "id": 2,
+    "title": "Trace which acknowledged orders survive a failure",
+    "summary": "Compare commit acknowledgment rules under a shared failure timeline.",
+    "minutes": 19,
+    "level": "Advanced",
+    "mode": "model",
+    "explain": [
+      "Assume three independent voting data-bearing replicas per engine, durable storage, no forced reconfiguration, and a single leaseholder or primary failure. Model PostgreSQL once with asynchronous streaming plus local synchronous_commit = on and once with one eligible synchronous standby. Model MongoDB writes with w:'majority', j:true on three voting data-bearing members, and CockroachDB with a single-range write replicated durably to a Raft quorum.",
+      "Track a test order A emitted by the client. Its record is durable on node 1 at 4 ms and on node 2 at 9 ms. Node 3 lags until 15 ms. At 12 ms node 1 fails. The second node remains available and eligible. For PostgreSQL’s synchronous case, assume safe promotion uses the candidate containing the acknowledged WAL. For MongoDB’s majority and CockroachDB’s quorum cases, assume normal election and recovery protocols.",
+      "These event times are inputs to the model. Actual response time includes leader processing, acknowledgment propagation, routing and client networking. A client timeout can occur after a committed write survives."
+    ],
+    "nodes": [
+      "Submit A",
+      "Node 1 durable",
+      "Node 2 durable",
+      "Node 1 fails"
+    ],
+    "states": [
+      {
+        "label": "0 ms",
+        "active": 0,
+        "detail": "The client submits order A."
+      },
+      {
+        "label": "4 ms",
+        "active": 1,
+        "detail": "Node 1 has durable local state. Asynchronous PostgreSQL can acknowledge at this milestone."
+      },
+      {
+        "label": "9 ms",
+        "active": 2,
+        "detail": "Node 2 reaches the durability point. The modeled two-copy commit policies can now meet their respective durability quorum."
+      },
+      {
+        "label": "12 ms",
+        "active": 3,
+        "detail": "Node 1 fails. Node 2 retains order A."
+      }
+    ],
+    "task": "Place each commit policy’s earliest eligible ACK on the model timeline. Then move the failure from 12 ms to 7 ms and state which policy may already have acknowledged order A with only a single durable copy.",
+    "hint": "With three members, a majority is two. For synchronous PostgreSQL, count primary plus one eligible standby under the assumed configuration.",
+    "solution": "At 4 ms async PostgreSQL can acknowledge locally; the other modeled policies need the second durable copy, first available at 9 ms. At 12 ms node 2 has A. With a 7 ms loss and no second durable copy, an acknowledged async PostgreSQL write may be lost. The others do not yet meet the stipulated ACK conditions.",
+    "experiment": "Assume the quorum commit completes but the client socket closes before the response. Build a retry plan with a stable order ID for all three engines.",
+    "reflect": "Why are three replicas alone insufficient to state a durability promise?",
+    "question": "Node 1 fails at 7 ms and is unrecoverable. Which write may have received a successful response without a surviving durable copy?",
+    "choices": [
+      "The stipulated journaled majority MongoDB write.",
+      "The stipulated single-range CockroachDB quorum write.",
+      "The PostgreSQL write with asynchronous replication and local commit durability."
+    ],
+    "correct": 2,
+    "why": "With local-only acknowledgment, durability on the original primary can be enough to respond while replicas still lag."
+  },
+  {
+    "id": 3,
+    "title": "Compare row, document and range transactions",
+    "summary": "Map one invariant to three contention and retry strategies.",
+    "minutes": 19,
+    "level": "Advanced",
+    "mode": "model",
+    "explain": [
+      "A reservation service starts with two inventory slots, both open. Two requests can each close a different slot, but at least one must remain open for an emergency reservation. Both requests first observe two open slots. They then attempt independent writes.",
+      "In PostgreSQL, separate row updates based on the same REPEATABLE READ snapshot can produce write skew. Use SERIALIZABLE with whole-transaction retries or lock a shared invariant row before reading under a compatible strategy. In MongoDB, placing both flags in one document allows an atomic conditional update that requires the other flag to remain true. A multi-document snapshot transaction alone does not necessarily serialize an invariant over disjoint documents.",
+      "In CockroachDB’s assumed SERIALIZABLE SQL transactions, the conflicting read dependencies can require transaction retries. The client must re-evaluate the condition on a new attempt. Keep business-operation IDs when retries can encounter an ambiguous outcome."
+    ],
+    "nodes": [
+      "Two slots",
+      "Both observe 2",
+      "Competing changes",
+      "Recheck"
+    ],
+    "states": [
+      {
+        "label": "Start",
+        "active": 0,
+        "detail": "Slot 1 = open, slot 2 = open."
+      },
+      {
+        "label": "Read",
+        "active": 1,
+        "detail": "Requests A and B each see both slots open."
+      },
+      {
+        "label": "Write",
+        "active": 2,
+        "detail": "A closes slot 1. B wants to close slot 2."
+      },
+      {
+        "label": "Enforce",
+        "active": 3,
+        "detail": "A serialized decision or atomic shared-document condition causes the second request to inspect the updated state."
+      }
+    ],
+    "task": "Trace the result if each request reads a REPEATABLE READ snapshot and changes a different PostgreSQL row. Then model one atomic MongoDB document update per request and serializable SQL retries for the same rule.",
+    "hint": "Count the open slots at the decision point. The successful second operation must see one open slot and leave it open, or reject its request.",
+    "solution": "The concurrent snapshot row updates can leave zero open. A MongoDB conditional update on one shared document can match exactly one of the attempts. Serializable SQL ensures an equivalent serial outcome if the application retries any serialization failure and rechecks availability.",
+    "experiment": "Add ten slots. Compare the cost of putting all ten flags in one document with locking one guard row or relying on SQL retry handling.",
+    "reflect": "Which data model makes the atomic unit align most directly with the invariant, and how can that change contention?",
+    "question": "Why does retrying only the failed write step risk losing the invariant?",
+    "choices": [
+      "The earlier decision might rely on a snapshot that no longer matches the current state.",
+      "Retries always erase the database’s committed data.",
+      "A retried write automatically creates a new inventory slot."
+    ],
+    "correct": 0,
+    "why": "Retrying the whole logical transaction recreates the read and decision against a new snapshot."
+  },
+  {
+    "id": 4,
+    "title": "Compare the blast radius of one node disappearing",
+    "summary": "Track which requests depend on a primary, shard or range leaseholder.",
+    "minutes": 18,
+    "level": "Advanced",
+    "mode": "model",
+    "explain": [
+      "Consider twelve tenant write requests spread evenly over three logical buckets A, B and C. Compare one PostgreSQL primary with two replicas, a sharded MongoDB deployment with an independent healthy replica set per bucket, and a CockroachDB cluster with each bucket in a separate range whose leaseholders are spread over three nodes.",
+      "In this model the failed node is the PostgreSQL primary, the primary of MongoDB shard A or the leaseholder of CockroachDB range A. Other MongoDB shard primaries stay reachable, and every affected replica group retains the votes it needs. Requests target one known shard or range. There is no cross-shard transaction, routing outage or shared dependency.",
+      "An affected request may wait, fail and retry, or succeed after rerouting. The number of requests depending on the failed component measures exposed workload, not the exact error count."
+    ],
+    "nodes": [
+      "12 writes",
+      "Primary path",
+      "Shard A",
+      "Range A"
+    ],
+    "states": [
+      {
+        "label": "Map",
+        "active": 0,
+        "detail": "Four requests go to each bucket in the workload."
+      },
+      {
+        "label": "PostgreSQL",
+        "active": 1,
+        "detail": "All 12 use one primary path until a standby takes over."
+      },
+      {
+        "label": "MongoDB",
+        "active": 2,
+        "detail": "Four requests targeting shard A depend on its primary recovery. B and C remain available under the assumptions."
+      },
+      {
+        "label": "CockroachDB",
+        "active": 3,
+        "detail": "Four requests target the range whose leaseholder was lost, with voting replicas still available to restore service."
+      }
+    ],
+    "task": "Count the requests directly dependent on the failed write leader in each scenario. Add one logical transaction that spans bucket A and bucket B and identify what becomes exposed.",
+    "hint": "Follow each operation’s actual route. A request that needs two buckets depends on both.",
+    "solution": "One PostgreSQL primary exposes 12 of 12 writes. With the balanced and independent shard/range placement, only 4 of 12 target the affected MongoDB shard or CockroachDB range. A cross-bucket transaction that touches A is exposed as well, regardless of whether B remains reachable.",
+    "experiment": "Put MongoDB primaries A and B on the same failed infrastructure domain. Recompute the directly exposed writes. Repeat for two CockroachDB leaseholders on one lost node while keeping their respective voting quorums.",
+    "reflect": "What conditions could cause an operation outside the modeled bucket A to pause anyway?",
+    "question": "Affected requests can retry, so what does four of twelve quantify directly?",
+    "choices": [
+      "Exactly four application error responses.",
+      "The fraction of requests whose route uses the failed bucket’s leader.",
+      "That both healthy buckets lose their own majority."
+    ],
+    "correct": 1,
+    "why": "Routing shows which work is exposed. Actual client outcomes depend on recovery, timeouts and retries."
+  },
+  {
+    "id": 5,
+    "title": "Compare scale-up choices with a hot tenant",
+    "summary": "Calculate headroom and balance from a comparable write workload.",
+    "minutes": 19,
+    "level": "Advanced",
+    "mode": "model",
+    "explain": [
+      "A workload arrives at 1,600 one-row orders per second. Tenants in group A make up 70% and tenants in B make up the remainder. A modeled PostgreSQL primary sustains 1,000 orders/s. Two independent shards or ranges each sustain 900 orders/s under the same transaction and durability assumptions. These numbers are exercise inputs, not engine benchmarks.",
+      "PostgreSQL can increase a single write primary’s capacity through hardware, tuning or amortized work; application-routed shards add independent write capacity. MongoDB routes requests by a chosen shard key, and CockroachDB distributes SQL key ranges. Both can become skewed when one key or contiguous range is especially hot. Batching increases rows per commit and changes latency and processing semantics.",
+      "As a separate historical point, this workspace's local report observed 1,753.2 TPS for two independently routed CNPG clusters and 2,486.2 TPS for CockroachDB in its one-row experiments. No comparable MongoDB number was captured. Those report values are tied to their topology and clients and do not replace the exercise assumptions."
+    ],
+    "nodes": [
+      "1,600 orders/s",
+      "One primary",
+      "Group A",
+      "Group B"
+    ],
+    "states": [
+      {
+        "label": "Demand",
+        "active": 0,
+        "detail": "Group A sends 1,120 orders/s; B sends 480."
+      },
+      {
+        "label": "Single primary",
+        "active": 1,
+        "detail": "A 1,000-order/s capacity would leave 600 orders/s unserved at steady state."
+      },
+      {
+        "label": "Skewed split",
+        "active": 2,
+        "detail": "A exceeds its 900-order/s budget by 220."
+      },
+      {
+        "label": "Unused capacity",
+        "active": 3,
+        "detail": "B has 420 orders/s spare while A remains saturated."
+      }
+    ],
+    "task": "Calculate the shortfall for the single primary and for the skewed split. Find how much load can be moved from A to B so both stay under 900 orders/s.",
+    "hint": "Let x orders per second move from A to B. Require 1120 − x ≤ 900 and 480 + x ≤ 900.",
+    "solution": "The single primary is 600 orders/s short. In the skewed split A is 220 short while B has 420 spare. Moving any 220–420 orders/s from A to B satisfies both modeled budgets. A move of 320 yields 800 orders/s per target.",
+    "experiment": "Suppose group A consists of one indivisible tenant whose writes all serialize on one key. Explain why reassigning other tenants may not make the arithmetic solution operationally possible. Propose a revised data or workload design and state its tradeoffs.",
+    "reflect": "Which rule for tenant locality would be affected if one tenant’s data moved across independent write targets?",
+    "question": "Why can two 900-order/s targets fail to handle a 1,600-order/s workload?",
+    "choices": [
+      "Their combined modeled capacity is only 1,000.",
+      "A transaction can never use a database with more than one target.",
+      "Demand can exceed the capacity of one target even though total capacity is sufficient."
+    ],
+    "correct": 2,
+    "why": "Per-target saturation controls the result. Aggregate capacity cannot absorb a hot target unless the workload can be redistributed."
+  }
+]

@@ -1,0 +1,89 @@
+#!/usr/bin/env bash
+set -euo pipefail
+cd "$(dirname "$0")"
+umask 077
+source mongodb/kind/images
+cluster=db-labs-mongo
+state="$PWD/.mongodb-kind"
+config="$state/config"
+export KIND_EXPERIMENTAL_PROVIDER=docker
+die() { echo "$*" >&2; exit 1; }
+cached() {
+  local id
+  id=$(docker image inspect "$1" --format '{{.Id}}') || die "Missing cached $1. No download attempted."
+  [[ $id == "$2" ]] || die "Unexpected image ID for $1. Review mongodb/kind/images."
+}
+local_engine() {
+  [[ -z ${DOCKER_HOST:-} ]] || die "Unset DOCKER_HOST and use a local Docker context."
+  [[ $(docker context inspect --format '{{.Endpoints.docker.Host}}') == unix://* ]] || die "Require a local Docker socket."
+}
+k() { kubectl --kubeconfig "$config" --context "kind-$cluster" --namespace default "$@"; }
+owned() {
+  local id
+  [[ -s $config && -s $state/node ]] || die "No managed cluster. Run ./lab up"
+  id=$(docker inspect --type container --format '{{.Id}}' "$cluster-control-plane")
+  [[ $id == "$(cat "$state/node")" ]] || die "Cluster identity changed. Refusing to proceed."
+}
+prepare() {
+  cached "$KIND_IMAGE" "$KIND_ID"
+  cached "$MONGO_IMAGE" "$MONGO_ID"
+  cached "$NODE_IMAGE" "$NODE_ID"
+  cached "$PG_IMAGE" "$PG_ID"
+  cached "$REDIS_IMAGE" "$REDIS_ID"
+  mkdir -p "$state"
+  if [[ -s $state/node ]]; then
+    owned
+  else
+    local clusters
+    clusters=$(kind get clusters)
+    if grep -Fxq "$cluster" <<< "$clusters"; then die "Refusing to adopt an existing $cluster cluster."; fi
+    kind create cluster --name "$cluster" --image "$KIND_IMAGE" --kubeconfig "$config" --wait 120s
+    docker inspect --type container --format '{{.Id}}' "$cluster-control-plane" > "$state/node"
+  fi
+  # Docker Desktop caches only one platform of each multi-architecture index.
+  local platform
+  platform=$(docker image inspect "$KIND_IMAGE" --format '{{.Os}}/{{.Architecture}}')
+  docker image save --platform "$platform" "$MONGO_IMAGE" "$NODE_IMAGE" "$PG_IMAGE" "$REDIS_IMAGE" |
+    docker exec -i "$cluster-control-plane" ctr --namespace=k8s.io images import --platform "$platform" -
+}
+deploy() {
+  owned
+  k create configmap workshop-materials --dry-run=client -o yaml \
+    --from-file=mongodb/kind/pg.sh --from-file=app/postgres.js --from-file=app/redis.js \
+    --from-file=app/web/btree.js --from-file=app/web/btree.css \
+    --from-file=app/web/workshop.js --from-file=app/web/workshop.css --from-file=app/web/progress.js \
+    --from-file=curriculum/incidents.json --from-file=curriculum/compare.json --from-file=curriculum/kafka.json \
+    --from-file=curriculum/modules.js --from-file=sql.json=curriculum/postgres.json --from-file=curriculum/internals.json \
+    --from-file=mongodb/kind/start.sh --from-file=app/server.js \
+    --from-file=app/web/app.js --from-file=app/web/app.css --from-file=app/web/index.html \
+    --from-file=mongodb/lessons/course.js --from-file=mongodb/lessons/lessons.json \
+    --from-file=postgres-cnpg/lessons/postgres.json --from-file=postgres-cnpg/lessons/cnpg.json \
+    --from-file=app/web/figures.js --from-file=app/web/figures.css \
+    --from-file=postgres-cnpg/lessons/deep-a.json --from-file=postgres-cnpg/lessons/deep-b.json \
+    --from-file=postgres-cnpg/lessons/sources.json \
+    --from-file=mongodb/lessons/test.js | k apply --server-side --field-manager=db-labs -f -
+  k delete pod workshop-course --ignore-not-found --wait=true
+  k apply -f mongodb/kind/pod.yaml
+  k wait --for=condition=Ready pod/workshop-course --timeout=90s || {
+    k logs workshop-course --all-containers --tail=30
+    die "Course did not become ready."
+  }
+}
+serve() {
+  owned
+  echo "Open http://localhost:8710/ when forwarding starts. Ctrl-C stops forwarding."
+  k port-forward --address 127.0.0.1 pod/workshop-course 8710:8710
+}
+case ${1:-} in
+  up) local_engine; prepare; deploy; serve;;
+  prepare) local_engine; prepare;;
+  deploy) local_engine; deploy;;
+  serve) local_engine; serve;;
+  status) local_engine; owned; k get pod workshop-course;;
+  test) local_engine; owned; k exec -i workshop-course -c course -- /usr/local/bin/node - < tests/course.cjs;;
+  down)
+    local_engine; owned
+    kind delete cluster --name "$cluster" --kubeconfig "$config"
+    rm -f "$state/node" "$config";;
+  *) echo "Usage: ./lab up | status | serve | test | down | prepare | deploy"; exit 2;;
+esac

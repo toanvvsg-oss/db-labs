@@ -1,0 +1,11 @@
+#!/usr/bin/env bash
+set -euo pipefail
+cd "$(dirname "$0")/.."
+# Reuse the existing local test image. Mount only source and tests, never kubeconfig.
+exec docker run --rm --pull never --network none --user 1000:1000 --cap-drop ALL \
+  --security-opt no-new-privileges --read-only --tmpfs /tmp:size=256m --pids-limit 512 \
+  --memory 1g -e HOME=/tmp -v "$PWD/app:/course/app:ro" -v "$PWD/curriculum:/course/curriculum:ro" \
+  -v "$PWD/postgres-cnpg/lessons:/course/postgres-cnpg/lessons:ro" \
+  -v "$PWD/tests:/course/tests:ro" -v "$PWD/mongodb/lessons:/course/mongodb/lessons:ro" \
+  sha256:ec94aaf8f83011f17b52e9b8b21d32eec84b7198cce515a5cdfb5d143bdffe33 \
+  node /course/tests/browser.mjs

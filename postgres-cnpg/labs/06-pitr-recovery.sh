@@ -5,6 +5,9 @@ set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 # shellcheck source=../lib/common.sh
 source "${SCRIPT_DIR}/../lib/common.sh"
+require_lab_context
+require_resource_absent backup pg-lab-base-backup
+require_resource_absent cluster pg-lab-pitr
 
 kctl wait --for=condition=Ready "cluster/${DEFAULT_CLUSTER}" --timeout=180s >/dev/null
 kctl rollout status deployment/minio --timeout=120s >/dev/null
@@ -17,9 +20,8 @@ log "Ensuring pg-backups bucket exists in MinIO..."
 kctl exec -i write-sim -- python3 - s3-ensure-bucket < "${PG_LAB_ROOT}/lib/bench.py"
 
 log "Taking full base backup (pg-lab-base-backup)..."
-kctl delete backup pg-lab-base-backup --ignore-not-found --wait=true >/dev/null 2>&1 || true
-t_bkp0="$(date +%s.%N)"
-cat <<EOF | kctl apply -f -
+t_bkp0="$(lab_now)"
+cat <<EOF | kctl create -f -
 apiVersion: postgresql.cnpg.io/v1
 kind: Backup
 metadata:
@@ -39,11 +41,10 @@ for _ in $(seq 1 120); do
   sleep 2
 done
 [ "${phase}" = "completed" ] || die "Base backup timed out (phase=${phase})"
-log "Base backup completed in $(elapsed_sec "${t_bkp0}" "$(date +%s.%N)")s (backupId=$(kctl get backup pg-lab-base-backup -o jsonpath='{.status.backupId}'))"
+log "Base backup completed in $(elapsed_sec "${t_bkp0}" "$(lab_now)")s (backupId=$(kctl get backup pg-lab-base-backup -o jsonpath='{.status.backupId}'))"
 
 log "Inserting 750 MD5-checksummed rows across 2 batches..."
 kctl exec write-sim -- psql -q -v ON_ERROR_STOP=1 -c "
-  DROP TABLE IF EXISTS orders_pitr;
   CREATE TABLE orders_pitr (
     id INT PRIMARY KEY,
     batch INT NOT NULL,
@@ -74,9 +75,8 @@ kctl exec "${primary}" -- psql -q -U postgres -c "SELECT pg_switch_wal();" >/dev
 sleep 5
 
 log "Restoring new cluster pg-lab-pitr to ${pre_ts}..."
-kctl delete cluster pg-lab-pitr --ignore-not-found --wait=true >/dev/null 2>&1 || true
-t_rec0="$(date +%s.%N)"
-cat <<EOF | kctl apply -f -
+t_rec0="$(lab_now)"
+cat <<EOF | kctl create -f -
 apiVersion: postgresql.cnpg.io/v1
 kind: Cluster
 metadata:
@@ -110,7 +110,7 @@ spec:
 EOF
 
 kctl wait --for=condition=Ready cluster/pg-lab-pitr --timeout=240s >/dev/null
-log "pg-lab-pitr Ready in $(elapsed_sec "${t_rec0}" "$(date +%s.%N)")s"
+log "pg-lab-pitr Ready in $(elapsed_sec "${t_rec0}" "$(lab_now)")s"
 
 rec_total="$(kctl exec pg-lab-pitr-1 -- psql -q -U postgres -d app -Atc "SELECT count(*) FROM orders_pitr;")"
 rec_bad="$(kctl exec pg-lab-pitr-1 -- psql -q -U postgres -d app -Atc "SELECT count(*) FROM orders_pitr WHERE payload_md5 <> md5(payload);")"

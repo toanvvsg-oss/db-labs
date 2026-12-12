@@ -1,0 +1,11 @@
+# Expected Docker image IDs in the local cache. No implicit pulls or mutable fallback.
+KIND_IMAGE=kindest/node:v1.37.0
+KIND_ID=sha256:a1ed56cfb0e7b93589bdf97c8cd566405a265939e3620fc4f5de89adff580ae5
+MONGO_IMAGE=mongo:8.0
+MONGO_ID=sha256:a41c17abd625b1417858c7c316906cf295f219a8d2fa19340b96be04b3233908
+NODE_IMAGE=node:24-trixie-slim
+NODE_ID=sha256:dba4ec110a0d6a2f5c030319586a231e634325e344b80577e25f9cbf303aa6f7
+PG_IMAGE=postgres:17.11-alpine
+PG_ID=sha256:18cfe3ef5e6815560c98237d6216d1e5119702fb0f3894c8785dd58b8bbe5d73
+REDIS_IMAGE=redis:6.2.24-alpine
+REDIS_ID=sha256:d0c875bdacfb5c4d2c2d9124de3f53cee1dc9ceff8936bd459fabc135cb33015

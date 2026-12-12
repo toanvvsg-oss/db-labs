@@ -7,8 +7,10 @@ MANIFESTS_DIR="${PG_LAB_ROOT}/manifests"
 DOCS_DIR="${DOCS_DIR:-${PG_LAB_ROOT}/docs}"
 
 PG_IMAGE="${PG_IMAGE:-docker.io/library/pg17-barman:17-bookworm}"
-DEFAULT_CLUSTER="${DEFAULT_CLUSTER:-pg-lab}"
-DEFAULT_NS="${DEFAULT_NS:-default}"
+DEFAULT_CLUSTER=pg-lab
+DEFAULT_NS=default
+CNPG_LAB_CONTEXT=kind-cnpg-lab
+CNPG_LAB_KUBECONFIG=""
 
 log() {
   printf '[%s] %s\n' "$(date -u +%H:%M:%S)" "$*"
@@ -19,13 +21,87 @@ die() {
   exit 1
 }
 
-# Run kubectl via mise if available in PG_LAB_ROOT, else fall back to PATH.
-kctl() {
+# Run pinned lab tools via mise when configured.
+lab_tool() {
   if command -v mise >/dev/null 2>&1 && [ -f "${PG_LAB_ROOT}/mise.toml" ]; then
-    (cd "${PG_LAB_ROOT}" && mise exec -- kubectl "$@")
+    (cd "${PG_LAB_ROOT}" && mise exec -- "$@")
   else
-    kubectl "$@"
+    "$@"
   fi
+}
+
+require_lab_context() {
+  local current local_config selected_identity local_identity identity_format
+  current="$(lab_tool kubectl config current-context)" ||
+    die "Could not read the current Kubernetes context."
+  [ "${current}" = "${CNPG_LAB_CONTEXT}" ] ||
+    die "Select the dedicated ${CNPG_LAB_CONTEXT} context before running this lab."
+
+  local_config="$(lab_tool kind get kubeconfig --name cnpg-lab)" ||
+    die "Could not get the local kind cluster cnpg-lab."
+  [ -n "${local_config}" ] || die "Local kind returned an empty kubeconfig."
+
+  identity_format='{.clusters[0].cluster.server}{"|"}{.clusters[0].cluster.certificate-authority-data}'
+  selected_identity="$(lab_tool kubectl --context="${CNPG_LAB_CONTEXT}" config view --raw --minify --flatten -o "jsonpath=${identity_format}")" ||
+    die "Could not read the selected kubeconfig identity."
+  local_identity="$(lab_tool kubectl --kubeconfig=<(printf '%s\n' "${local_config}") config view --raw --minify --flatten -o "jsonpath=${identity_format}")" ||
+    die "Could not read the local kind kubeconfig identity."
+  case "${local_identity%%|*}" in
+    https://127.0.0.1:*|https://localhost:*|https://\[::1\]:*) ;;
+    *) die "The local kind API must use a loopback address." ;;
+  esac
+  [ -n "${local_identity#*|}" ] && [ "${selected_identity}" = "${local_identity}" ] ||
+    die "The selected context does not match the local kind API address and CA."
+
+  CNPG_LAB_KUBECONFIG="${local_config}"
+}
+
+kctl() {
+  [ -n "${CNPG_LAB_KUBECONFIG}" ] || die "Call require_lab_context before using kctl."
+  local arg
+  for arg in "$@"; do
+    case "${arg}" in
+      --) break ;;
+      --context|--context=*|--cluster|--cluster=*|--kubeconfig|--kubeconfig=*|--server|--server=*|-s|-s?*)
+        die "Lab Kubernetes connection overrides are disabled."
+        ;;
+    esac
+  done
+  lab_tool kubectl --kubeconfig=<(printf '%s\n' "${CNPG_LAB_KUBECONFIG}") \
+    --context="${CNPG_LAB_CONTEXT}" --namespace="${DEFAULT_NS}" "$@"
+}
+
+require_resource_absent() {
+  local existing
+  existing="$(kctl get "$@" --ignore-not-found -o name)" ||
+    die "Could not check whether $* already exists."
+  [ -z "${existing}" ] || die "Resource already exists: ${existing}."
+}
+
+create_lab_namespace() {
+  local ns="$1" uid
+  uid="$(kctl create namespace "${ns}" -o jsonpath='{.metadata.uid}')" ||
+    die "Could not create fresh lab namespace ${ns}."
+  [ -n "${uid}" ] || die "Could not identify the created namespace ${ns}."
+  printf '%s\n' "${uid}"
+}
+
+delete_lab_resource() {
+  local path="$1" uid="$2"
+  [ -n "${uid}" ] || return 0
+  # The API checks the UID atomically, including if a name was reused.
+  kctl delete --request-timeout=10s --raw="${path}" -f - >/dev/null <<EOF
+{"apiVersion":"v1","kind":"DeleteOptions","preconditions":{"uid":"${uid}"}}
+EOF
+}
+
+lab_now() {
+  python3 -c 'import time; print(time.time())'
+}
+
+require_positive_count() {
+  [[ "$1" =~ ^[[:space:]]*[1-9][0-9]*[[:space:]]*$ ]] ||
+    die "No ACKs observed for $2."
 }
 
 elapsed_sec() {
@@ -37,7 +113,11 @@ elapsed_sec() {
 get_primary() {
   local cluster="${1:-${DEFAULT_CLUSTER}}"
   local ns="${2:-${DEFAULT_NS}}"
-  kctl get cluster "${cluster}" -n "${ns}" -o jsonpath='{.status.currentPrimary}'
+  local primary
+  primary="$(kctl get cluster "${cluster}" -n "${ns}" --request-timeout=5s -o jsonpath='{.status.currentPrimary}')" ||
+    return 1
+  [ -n "${primary}" ] || return 1
+  printf '%s\n' "${primary}"
 }
 
 get_standbys() {
@@ -54,23 +134,41 @@ wait_for_primary_change() {
   local old_primary="$2"
   local ns="${3:-${DEFAULT_NS}}"
   local timeout_sec="${4:-120}"
-  local t_start
-  t_start="$(date +%s.%N)"
-
-  local max_iters=$((timeout_sec * 2))
-  local cur=""
-  for _ in $(seq 1 "${max_iters}"); do
+  local t_start="${5:-}" deadline=$((SECONDS + timeout_sec)) cur
+  [ -n "${old_primary}" ] || die "Cannot wait for a change from an empty primary."
+  [ -n "${t_start}" ] || t_start="$(lab_now)"
+  while [ "${SECONDS}" -lt "${deadline}" ]; do
     cur="$(get_primary "${cluster}" "${ns}" 2>/dev/null || true)"
     if [ -n "${cur}" ] && [ "${cur}" != "${old_primary}" ]; then
-      local t_end
-      t_end="$(date +%s.%N)"
-      printf '%s|%s\n' "${cur}" "$(elapsed_sec "${t_start}" "${t_end}")"
+      printf '%s|%s\n' "${cur}" "$(elapsed_sec "${t_start}" "$(lab_now)")"
       return 0
     fi
     sleep 0.5
   done
 
-  die "Cluster ${cluster} in ${ns} did not fail over from ${old_primary} within ${timeout_sec}s"
+  die "Cluster ${cluster} in ${ns} did not report a new primary from ${old_primary} within ${timeout_sec}s."
+}
+
+# Observe workload recovery on the new primary using the host observation clock.
+wait_for_writer_ack() {
+  local prefix="$1" pod="$2" t_start="$3" ns="${4:-${DEFAULT_NS}}"
+  local ip ack deadline=$((SECONDS + 60))
+  [ -n "${pod}" ] || die "Cannot check client recovery without a primary pod."
+  while [ "${SECONDS}" -lt "${deadline}" ]; do
+    ip="$(kctl get pod "${pod}" -n "${ns}" --request-timeout=5s -o jsonpath='{.status.podIP}' 2>/dev/null || true)"
+    if [ -n "${ip}" ]; then
+      ack="$(kctl exec write-sim -n "${ns}" --request-timeout=5s -- sh -c '
+        cat "/tmp/$1"_acked_*.log 2>/dev/null |
+          awk -F "|" -v ip="$2" '\''$4 == ip { print "acked"; exit }'\''
+      ' sh "${prefix}" "${ip}" 2>/dev/null || true)"
+      if [ "${ack}" = "acked" ]; then
+        elapsed_sec "${t_start}" "$(lab_now)"
+        return 0
+      fi
+    fi
+    sleep 0.5
+  done
+  die "No client write ACK from ${pod} within the 60s observation window."
 }
 
 # Ensure the persistent client pod `write-sim` is Running & Ready.
@@ -78,11 +176,11 @@ ensure_write_sim() {
   local ns="${1:-${DEFAULT_NS}}"
   local pghost="${2:-pg-lab-rw}"
   local phase
-  phase="$(kctl get pod write-sim -n "${ns}" -o jsonpath='{.status.phase}' 2>/dev/null || true)"
+  phase="$(kctl get pod write-sim -n "${ns}" --ignore-not-found -o jsonpath='{.status.phase}')" ||
+    die "Could not check the write-sim pod."
 
-  if [ "${phase}" != "Running" ]; then
-    kctl delete pod write-sim -n "${ns}" --ignore-not-found --wait=true >/dev/null 2>&1 || true
-    cat <<EOF | kctl apply -n "${ns}" -f -
+  if [ -z "${phase}" ]; then
+    cat <<EOF | kctl create -n "${ns}" -f -
 apiVersion: v1
 kind: Pod
 metadata:
@@ -163,14 +261,13 @@ tbl="$1"; w="$2"; rep="$3"; pfx="$4"; delay="$5"
 seq=1
 while [ ! -f "/tmp/${pfx}_stop" ]; do
   seed="${pfx}-w${w}-s${seq}-$(date +%s%N)"
-  ts="$(date -u +%Y-%m-%dT%H:%M:%S.%3NZ)"
   sql="WITH d AS (SELECT repeat(md5('${seed}'), ${rep}) AS p) INSERT INTO ${tbl}(worker_id, seq, payload, payload_md5) SELECT ${w}, ${seq}, p, md5(p) FROM d RETURNING worker_id, seq, payload_md5, host(server_addr);"
-  if out="$(psql -q -v ON_ERROR_STOP=1 -Atc "${sql}" 2>/dev/null)"; then
+  if out="$(PGOPTIONS="-c statement_timeout=4000" psql -q -v ON_ERROR_STOP=1 -Atc "${sql}" 2>/dev/null)"; then
     if [ -n "${out}" ]; then
-      printf '%s|%s\n' "${out}" "${ts}" >> "/tmp/${pfx}_acked_${w}.log"
+      printf '%s|%s\n' "${out}" "$(date +%s.%N)" >> "/tmp/${pfx}_acked_${w}.log"
     fi
   else
-    printf '%s|%s|%s\n' "${w}" "${seq}" "${ts}" >> "/tmp/${pfx}_err_${w}.log"
+    printf '%s|%s|%s\n' "${w}" "${seq}" "$(date +%s.%N)" >> "/tmp/${pfx}_err_${w}.log"
   fi
   seq=$((seq + 1))
   [ "${delay}" != "0" ] && sleep "${delay}"
@@ -198,7 +295,7 @@ stop_checksum_writers() {
 pfx="$1"
 touch "/tmp/${pfx}_stop"
 if [ -f "/tmp/${pfx}_pids" ]; then
-  for _ in $(seq 1 30); do
+  for _ in $(seq 1 50); do
     alive=0
     while read -r pid; do
       [ -n "${pid}" ] && kill -0 "${pid}" 2>/dev/null && alive=1
@@ -214,7 +311,7 @@ EOF
 }
 
 # Compare client-ACKed rows against rows persisted on primary_pod and verify MD5 checksums.
-verify_checksummed_writes() {
+verify_checksummed_writes() (
   local primary_pod="$1"
   local table_name="$2"
   local prefix="${3:-sim}"
@@ -222,13 +319,15 @@ verify_checksummed_writes() {
 
   local tmpdir
   tmpdir="$(mktemp -d)"
+  trap 'rm -rf "${tmpdir}"' EXIT
 
-  kctl exec write-sim -n "${ns}" -- sh -c "cat /tmp/${prefix}_acked_*.log 2>/dev/null | cut -d'|' -f1-3 | sort > /tmp/${prefix}_acked_keys.txt"
+  kctl exec write-sim -n "${ns}" -- sh -c "cat /tmp/${prefix}_acked_*.log 2>/dev/null | cut -d'|' -f1-3 > /tmp/${prefix}_acked_keys.txt"
   kctl exec write-sim -n "${ns}" -- sh -c "cat /tmp/${prefix}_err_*.log 2>/dev/null | wc -l" > "${tmpdir}/err_count.txt"
   kctl cp "${ns}/write-sim:/tmp/${prefix}_acked_keys.txt" "${tmpdir}/acked_keys.txt" >/dev/null
+  LC_ALL=C sort -o "${tmpdir}/acked_keys.txt" "${tmpdir}/acked_keys.txt"
 
   kctl exec "${primary_pod}" -n "${ns}" -- psql -q -U postgres -d app -Atc \
-    "SELECT worker_id || '|' || seq || '|' || payload_md5 FROM ${table_name};" | sort > "${tmpdir}/db_keys.txt"
+    "SELECT worker_id || '|' || seq || '|' || payload_md5 FROM ${table_name};" | LC_ALL=C sort > "${tmpdir}/db_keys.txt"
 
   local bad_md5 acked_total db_total missing in_flight err_count
   bad_md5="$(kctl exec "${primary_pod}" -n "${ns}" -- psql -q -U postgres -d app -Atc \
@@ -236,8 +335,9 @@ verify_checksummed_writes() {
 
   acked_total="$(wc -l < "${tmpdir}/acked_keys.txt")"
   db_total="$(wc -l < "${tmpdir}/db_keys.txt")"
-  missing="$(comm -23 "${tmpdir}/acked_keys.txt" "${tmpdir}/db_keys.txt" | wc -l)"
-  in_flight="$(comm -13 "${tmpdir}/acked_keys.txt" "${tmpdir}/db_keys.txt" | wc -l)"
+  require_positive_count "${acked_total}" "${table_name}"
+  missing="$(LC_ALL=C comm -23 "${tmpdir}/acked_keys.txt" "${tmpdir}/db_keys.txt" | wc -l)"
+  in_flight="$(LC_ALL=C comm -13 "${tmpdir}/acked_keys.txt" "${tmpdir}/db_keys.txt" | wc -l)"
   err_count="$(tr -d '[:space:]' < "${tmpdir}/err_count.txt")"
 
   log "--- Integrity Report (${table_name} on ${primary_pod}) ---"
@@ -257,12 +357,10 @@ verify_checksummed_writes() {
     ORDER BY first_ts;
   "
 
-  rm -rf "${tmpdir}"
-
   if [ "${missing}" -ne 0 ] || [ "${bad_md5}" -ne 0 ]; then
     die "Integrity failure: missing=${missing}, corrupt=${bad_md5}"
   fi
-}
+)
 
 # Resolve "<kind_node>|<cni_netns_path>" for a Running pod.
 get_pod_netns() {
@@ -271,6 +369,7 @@ get_pod_netns() {
   local node netns
   node="$(kctl get pod "${pod}" -n "${ns}" -o jsonpath='{.spec.nodeName}' 2>/dev/null || true)"
   [ -n "${node}" ] || return 1
+  lab_tool kind get nodes --name cnpg-lab | grep -Fxq -- "${node}" || return 1
   netns="$(docker exec "${node}" sh -c "POD_ID=\$(crictl pods --name '^${pod}\$' --state Ready -q | head -n 1); [ -n \"\${POD_ID}\" ] && crictl inspectp \"\${POD_ID}\" | grep -o '/var/run/netns/cni-[^\"]*' | head -n 1" 2>/dev/null || true)"
   [ -n "${netns}" ] || return 1
   printf '%s|%s\n' "${node}" "${netns}"

@@ -1,0 +1,53 @@
+.btree-demo {
+  display: grid;
+  gap: .65rem;
+  min-width: 0;
+  padding: clamp(.65rem, 2vw, 1rem);
+  border: 1px solid var(--ws-line, var(--line, #dcd9e9));
+  border-radius: .65rem;
+  background: var(--surface, #fff);
+}
+
+.btree-demo .btree-title { font-size: 1.12rem; }
+.btree-demo .btree-copy { color: var(--ws-muted, var(--muted, #59556f)); font-size: .89rem; }
+.btree-demo .btree-bounds { font-size: .78rem; }
+.btree-demo .btree-controls { display: flex; flex-wrap: wrap; align-items: end; gap: .4rem; }
+.btree-demo .btree-field { display: grid; gap: .2rem; min-width: 0; }
+.btree-demo .btree-label { font-size: .8rem; font-weight: 700; }
+
+.btree-demo :is(input, button) {
+  box-sizing: border-box;
+  min-height: 44px;
+  border: 1px solid #b2a6c8;
+  border-radius: .36rem;
+  padding: .42rem .55rem;
+  font: 680 .84rem/1.25 var(--sans, system-ui, sans-serif);
+}
+
+.btree-demo input { width: 5.5rem; background: #fff; color: var(--ink, #24203c); }
+.btree-demo input[readonly] { background: #f0ebf9; }
+.btree-demo input[aria-invalid='true'] { border-color: var(--error, #971e40); }
+.btree-demo button { background: #fff; color: var(--ws-accent, var(--accent, #5635aa)); cursor: pointer; }
+.btree-demo button:hover:not(:disabled) { background: #f0ebf9; }
+.btree-demo .btree-step { border-color: var(--ws-accent, var(--accent, #5635aa)); background: var(--ws-accent, var(--accent, #5635aa)); color: #fff; }
+.btree-demo .btree-step:hover { background: var(--accent-hover, #452788); }
+.btree-demo button:disabled { color: #6b6578; cursor: default; }
+.btree-demo :is(input, button):focus-visible { outline: 3px solid var(--accent, #5635aa); outline-offset: 2px; }
+
+.btree-demo .btree-canvas {
+  width: min(100%, 23rem);
+  justify-self: center;
+  border-radius: .5rem;
+  background: #f7f4fc;
+}
+
+.btree-demo svg { display: block; width: 100%; height: auto; }
+.btree-demo :is(.btree-parent, .btree-leaf) { fill: #fff; stroke: #9385a9; }
+.btree-demo .btree-highlight { fill: #ebe3fa; stroke: #65468f; stroke-width: 1.7; }
+.btree-demo :is(.btree-branch, .btree-sibling) { fill: none; stroke: #695887; stroke-width: 1.5; }
+.btree-demo .btree-sibling { stroke-dasharray: 2 1; }
+.btree-demo .btree-slot { fill: #f5f0fb; stroke: #b4a7c9; }
+.btree-demo .btree-slot-active { fill: #d6f7eb; stroke: #377e67; }
+.btree-demo .btree-heading { fill: #352848; font: 720 13px var(--sans, system-ui, sans-serif); }
+.btree-demo .btree-value { fill: #231b34; font: 680 14px var(--mono, monospace); }
+.btree-demo .btree-status { min-height: 2.65em; color: var(--ws-ink, var(--ink, #24203c)); font-size: .92rem; }

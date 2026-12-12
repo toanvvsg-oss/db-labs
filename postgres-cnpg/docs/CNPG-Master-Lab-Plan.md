@@ -39,8 +39,8 @@
 ### Lab 3: High-Throughput Write Scaling (Redpanda/Kafka + Micro-Batch `COPY`)
 - [x] Deploy lightweight Redpanda (Kafka-compatible) broker in `cnpg-lab` (`redpandadata/redpanda:v24.3.7`, topic `events`, 4 partitions)
 - [x] Produce high-volume event stream (`100,000` events in `2.954s` = `33,857.4 events/s`) into Redpanda
-- [x] Run micro-batch consumer using PostgreSQL `COPY` (`2,000` rows/batch) into `pg-lab` (`100,000` rows in `1.458s` = `68,583.2 rows/s` E2E, `179,416.0 rows/s` DB-only, `0` lag)
-- [x] Compare Grafana TPS, WAL rate, and rows/sec against single-row `INSERT`s (`1,045.9 rows/s` → **`65.6×` E2E / `171.5×` DB-only speedup**)
+- [x] Run micro-batch consumer using PostgreSQL `COPY` (`2,000` rows/batch) into `pg-lab` (`100,000` rows in `1.458s` = `68,583.2 rows/s` consumer through commit, `179,416.0 rows/s` DB-only, `0` lag)
+- [x] Compare Grafana TPS, WAL rate, and rows/sec against single-row `INSERT`s (`1,045.9 rows/s` → **`65.6×` consumer through commit / `171.5×` DB-only speedup**)
 - [x] Document results & screenshots (`cnpg-lab3-redpanda-copy.png` — [CNPG-Lab3-Scaling-Report.md](./CNPG-Lab3-Scaling-Report.md))
 
 ### Lab 4: Multi-Shard / Distributed SQL Comparison

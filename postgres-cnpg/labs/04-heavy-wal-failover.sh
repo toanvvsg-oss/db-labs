@@ -5,13 +5,7 @@ set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 # shellcheck source=../lib/common.sh
 source "${SCRIPT_DIR}/../lib/common.sh"
-
-cleanup() {
-  set +e
-  stop_checksum_writers "wal" >/dev/null 2>&1 || true
-  kctl exec write-sim -- sh -c '[ -f /tmp/pgbench_storm.pid ] && kill "$(cat /tmp/pgbench_storm.pid)" 2>/dev/null || true' >/dev/null 2>&1 || true
-}
-trap cleanup EXIT
+require_lab_context
 
 kctl wait --for=condition=Ready "cluster/${DEFAULT_CLUSTER}" --timeout=120s >/dev/null
 ensure_write_sim
@@ -26,18 +20,31 @@ start_lsn="$(kctl exec "${initial_primary}" -- psql -q -U postgres -Atc "SELECT 
 log "Initial primary: ${initial_primary} (Start LSN: ${start_lsn})"
 
 # Start 24-client pgbench background storm + 16x 4KB checksummed writers (repeat=128 * 32B = 4KB).
+cleanup() {
+  stop_checksum_writers "wal" >/dev/null 2>&1 || true
+  kctl exec write-sim -- sh -c '[ -f /tmp/pgbench_storm.pid ] && kill "$(cat /tmp/pgbench_storm.pid)" 2>/dev/null || true' >/dev/null 2>&1 || true
+}
+trap cleanup EXIT
+
 kctl exec write-sim -- sh -c 'nohup pgbench -c 24 -j 8 -T 20 >/tmp/pgbench_storm.out 2>&1 & echo $! > /tmp/pgbench_storm.pid'
 start_checksum_writers "heavy_wal_test" 16 128 "wal" "0"
 
 sleep 6
-log "Pre-kill 4KB ACKed writes: $(count_acked_writers "wal")"
+pre_acked="$(count_acked_writers "wal")"
+require_positive_count "${pre_acked}" "heavy WAL failover before fault"
+log "Pre-kill 4KB ACKed writes: ${pre_acked}"
 
-t_kill="$(date +%s.%N)"
+t_kill="$(lab_now)"
 log "Force-killing primary ${initial_primary} mid-WAL-storm..."
 kctl delete pod "${initial_primary}" --force --grace-period=0
 
-IFS='|' read -r new_primary promo_sec <<< "$(wait_for_primary_change "${DEFAULT_CLUSTER}" "${initial_primary}" "${DEFAULT_NS}" 180)"
-log "Promoted ${new_primary} in ${promo_sec}s; continuing writes for 5s..."
+change="$(wait_for_primary_change "${DEFAULT_CLUSTER}" "${initial_primary}" "${DEFAULT_NS}" 180 "${t_kill}")" ||
+  die "Primary change failed."
+IFS='|' read -r new_primary primary_change_sec <<< "${change}"
+log "CNPG reported primary ${new_primary} after ${primary_change_sec}s."
+client_sec="$(wait_for_writer_ack "wal" "${new_primary}" "${t_kill}")"
+log "Observed a workload write ACK from ${new_primary} by ${client_sec}s."
+
 sleep 5
 
 stop_checksum_writers "wal"
@@ -49,6 +56,6 @@ log "WAL generated across storm: ${wal_mb} MB (${start_lsn} -> ${end_lsn})"
 
 verify_checksummed_writes "${new_primary}" "heavy_wal_test" "wal"
 kctl wait --for=condition=Ready "cluster/${DEFAULT_CLUSTER}" --timeout=180s >/dev/null
-t_heal="$(date +%s.%N)"
+t_heal="$(lab_now)"
 log "Cluster 3/3 Ready in $(elapsed_sec "${t_kill}" "${t_heal}")s from kill."
-log "PASS: Heavy WAL storm failover verified with zero committed data loss."
+log "PASS: Heavy WAL storm failover verified with all recorded client ACKs preserved."

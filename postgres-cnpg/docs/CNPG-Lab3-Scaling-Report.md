@@ -2,7 +2,7 @@
 
 **Date:** 2026-12-12  
 **Lab Script:** `./postgres-cnpg/labs/08-redpanda-copy.sh`  
-**Status:** **PASS — 100,000 / 100,000 events ingested (`65.6×` E2E / `171.5×` DB-only speedup) with `0` lag**
+**Status:** **PASS — 100,000 / 100,000 events ingested (`65.6×` consumer through commit / `171.5×` DB-only speedup) with `0` lag**
 
 ---
 
@@ -17,11 +17,13 @@
 
 ## 2. Benchmark Results: Single-Row `INSERT` vs Redpanda + Micro-Batch `COPY`
 
+The producer ran separately before consumption. The consumer timer includes batch commits and client cleanup. The database-only timer measures COPY and commit calls. Neither measures the entire pipeline.
+
 | Workload | Rows | Duration | Throughput (rows/sec) | Speedup vs Baseline |
 | :--- | :---: | :---: | :---: | :---: |
 | **Baseline: 8-thread Single-Row ACID `INSERT`** | 4,000 | `3.824 s` | **1,045.9 rows/s** | `1.0×` |
 | **Redpanda Kafka Produce (`linger_ms=10`)** | 100,000 | `2.954 s` | **33,857.4 events/s** | `32.4×` |
-| **Redpanda Consume + PG `COPY` (2,000 rows/batch, E2E)** | 100,000 | `1.458 s` | **68,583.2 rows/s** | **`65.6×`** |
+| **Redpanda Consume + PG `COPY` (2,000 rows/batch, consumer through commit)** | 100,000 | `1.458 s` | **68,583.2 rows/s** | **`65.6×`** |
 | **PostgreSQL `COPY`-only (50 commits total)** | 100,000 | `0.557 s` | **179,416.0 rows/s** | **`171.5×`** |
 
 - **Data Verification:** `count = 100,000`, `min(event_id) = 1`, `max(event_id) = 100,000`

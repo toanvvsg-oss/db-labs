@@ -1,0 +1,591 @@
+[
+  {
+    "id": 1,
+    "title": "Build and verify a paid-sales report",
+    "summary": "Follow filters, groups and totals across a real PostgreSQL query.",
+    "minutes": 14,
+    "level": "Beginner",
+    "mode": "pg",
+    "explain": [
+      "WHERE controls which individual orders feed the aggregation. GROUP BY creates one group per buyer, and HAVING applies a condition to those combined totals. This matters when a buyer qualifies by making several small orders.",
+      "The output contract has four fields: buyer, revenue, number of paid orders and largest paid order. A deterministic ORDER BY makes an interactive report easy to verify. Store the reusable query in a view so the second connection can read the same definition against current data."
+    ],
+    "nodes": [
+      "Orders",
+      "Paid filter",
+      "Buyer totals",
+      "Report"
+    ],
+    "states": [
+      {
+        "label": "Read input",
+        "active": 0,
+        "detail": "There are six rows, including a pending order worth 80."
+      },
+      {
+        "label": "Filter",
+        "active": 1,
+        "detail": "The pending order is excluded before SUM runs."
+      },
+      {
+        "label": "Group",
+        "active": 2,
+        "detail": "Mai has two small paid orders that sum to 21."
+      },
+      {
+        "label": "Return",
+        "active": 3,
+        "detail": "An and Mai meet the threshold; Bo does not."
+      }
+    ],
+    "task": "Inspect the six orders. In A, create the paid_sales view so it returns buyer, revenue, paid_orders and largest_order. Exclude pending orders and keep buyers with at least 20 in total paid revenue. In B, query the view and order by revenue descending, then buyer.",
+    "hint": "Put status = 'paid' in WHERE. Use SUM, COUNT and MAX in SELECT, then use HAVING sum(total) >= 20.",
+    "solution": "An has revenue 30 across 1 order, largest 30. Mai has revenue 21 across 2 orders, largest 12. A persisted view computes both from the current orders.",
+    "experiment": "Run the report query with total >= 20 added in WHERE. Explain why it loses Mai. Then compare an ordinary query with the definition of a view after a source row changes.",
+    "reflect": "Which business rule belongs in WHERE, and which one belongs in HAVING?",
+    "question": "Why does adding total >= 20 to WHERE lose Mai?",
+    "choices": [
+      "Her paid orders are individually smaller than 20.",
+      "GROUP BY discards buyers with more than one order.",
+      "COUNT removes small transactions."
+    ],
+    "correct": 0,
+    "why": "Her two paid orders meet the threshold only after SUM combines them.",
+    "starter": {
+      "A": "SELECT * FROM sales_orders ORDER BY id;",
+      "B": "SELECT * FROM sales_orders WHERE status = 'paid' ORDER BY buyer, id;"
+    },
+    "seed": "CREATE TABLE sales_orders (id integer PRIMARY KEY, buyer text NOT NULL, status text NOT NULL, total integer NOT NULL);\nINSERT INTO sales_orders VALUES (1,'Mai','paid',12),(2,'Mai','paid',9),(3,'An','paid',30),(4,'Mai','pending',80),(5,'Bo','paid',12),(6,'Bo','paid',7);\nCREATE VIEW paid_sales AS SELECT buyer, sum(total) AS revenue, count(*) AS paid_orders, max(total) AS largest_order FROM sales_orders WHERE false GROUP BY buyer;",
+    "checkSql": "SELECT coalesce(jsonb_agg(to_jsonb(r) ORDER BY buyer) = '[{\"buyer\":\"An\",\"revenue\":30,\"paid_orders\":1,\"largest_order\":30},{\"buyer\":\"Mai\",\"revenue\":21,\"paid_orders\":2,\"largest_order\":12}]'::jsonb, false) FROM paid_sales r;",
+    "commands": [
+      {
+        "session": "A",
+        "code": "SELECT id, buyer, status, total FROM sales_orders ORDER BY id;",
+        "note": "Identify the pending order and predict what each buyer sums to."
+      },
+      {
+        "session": "A",
+        "code": "CREATE OR REPLACE VIEW paid_sales AS\nSELECT buyer, sum(total) AS revenue, count(*) AS paid_orders, max(total) AS largest_order\nFROM sales_orders WHERE status = 'paid'\nGROUP BY buyer HAVING sum(total) >= 20;",
+        "note": "The definition persists. It filters orders before aggregation and buyers afterward."
+      },
+      {
+        "session": "B",
+        "code": "SELECT * FROM paid_sales ORDER BY revenue DESC, buyer;",
+        "note": "Read the output from the independent session. Expect An 30 and Mai 21."
+      }
+    ]
+  },
+  {
+    "id": 2,
+    "title": "Measure an index that supports a top-N query",
+    "summary": "Use real execution plans and align index key order with equality and sort.",
+    "minutes": 18,
+    "level": "Beginner",
+    "mode": "pg",
+    "explain": [
+      "The events table contains 60,000 rows across 100 tenants. Tenant rows are interleaved in insertion order. A query looking for the latest five rows for one tenant initially has no matching index and must consider many rows.",
+      "A B-tree on (tenant_id, seq DESC) lets PostgreSQL enter one tenant’s ordered key range. It can stop after satisfying LIMIT 5. EXPLAIN (ANALYZE, BUFFERS) runs the SELECT and reports the chosen plan, actual row counts and logical buffer usage. Buffer hits may increase on warm runs, so compare plan work before interpreting elapsed time."
+    ],
+    "nodes": [
+      "Heap scan",
+      "Filter tenant",
+      "Index range",
+      "Five rows"
+    ],
+    "states": [
+      {
+        "label": "Before",
+        "active": 0,
+        "detail": "Without the matching index, a scan has to filter candidates and may need a sort or a backward scan over other tenants."
+      },
+      {
+        "label": "Filter",
+        "active": 1,
+        "detail": "A scan using the primary key can already supply sequence order, but it has to skip other tenants."
+      },
+      {
+        "label": "After",
+        "active": 2,
+        "detail": "The compound index places the requested tenant’s newest rows together."
+      },
+      {
+        "label": "Stop",
+        "active": 3,
+        "detail": "The scan can stop as soon as LIMIT consumes five matching rows."
+      }
+    ],
+    "task": "In A, measure the plan for the newest five events for tenant 7. Add a B-tree called tenant_events_latest_idx on tenant_id ascending and seq descending. In B, repeat the same explain and compare scan type, sort, measured rows and buffers.",
+    "hint": "The equality predicate should come before the order key in the index definition. Keep the query identical for both measurements.",
+    "solution": "Create tenant_events_latest_idx on tenant_events (tenant_id, seq DESC). The same SQL should return seq 59907, 59807, 59707, 59607 and 59507. The matching plan can read from the ordered range directly.",
+    "experiment": "Compare the plan for SELECT * WHERE tenant_id = 7 ORDER BY seq DESC LIMIT 5 with a query that selects most rows. Why might the planner prefer a sequential scan for the second query?",
+    "reflect": "Which result is strongest here: lower duration on one run, the absence of sort, or the reduction in buffer and row work?",
+    "question": "Why is tenant_id the first index key?",
+    "choices": [
+      "It keeps the equality matches for the target tenant adjacent.",
+      "It guarantees every query retrieves cached pages.",
+      "PostgreSQL requires the projected column to be first."
+    ],
+    "correct": 0,
+    "why": "The leading equality key isolates the tenant’s range, and the second key supplies order inside that range.",
+    "starter": {
+      "A": "EXPLAIN (ANALYZE, BUFFERS) SELECT tenant_id, seq, payload FROM tenant_events WHERE tenant_id = 7 ORDER BY seq DESC LIMIT 5;",
+      "B": "SELECT tenant_id, seq, payload FROM tenant_events WHERE tenant_id = 7 ORDER BY seq DESC LIMIT 5;"
+    },
+    "seed": "CREATE TABLE tenant_events (tenant_id integer NOT NULL, seq integer PRIMARY KEY, payload text NOT NULL);\nINSERT INTO tenant_events SELECT n % 100, n, repeat('e',40) FROM generate_series(0,59999) AS n;\nANALYZE tenant_events;",
+    "checkSql": "SELECT EXISTS (\n  SELECT FROM pg_index i\n  JOIN pg_class x ON x.oid = i.indexrelid\n  JOIN pg_am am ON am.oid = x.relam\n  JOIN pg_attribute a ON a.attrelid = i.indrelid AND a.attname = 'tenant_id'\n  JOIN pg_attribute b ON b.attrelid = i.indrelid AND b.attname = 'seq'\n  WHERE i.indexrelid = to_regclass('tenant_events_latest_idx')\n    AND i.indrelid = 'tenant_events'::regclass AND i.indisvalid AND am.amname = 'btree'\n    AND i.indnatts = 2 AND i.indnkeyatts = 2 AND i.indpred IS NULL\n    AND i.indkey[0] = a.attnum AND i.indkey[1] = b.attnum\n    AND (i.indoption[0] & 1) = 0 AND (i.indoption[1] & 1) = 1\n);",
+    "commands": [
+      {
+        "session": "A",
+        "code": "EXPLAIN (ANALYZE, BUFFERS) SELECT tenant_id, seq, payload FROM tenant_events WHERE tenant_id = 7 ORDER BY seq DESC LIMIT 5;",
+        "note": "Record the scan shape and rows removed by filter. The primary-key scan may be chosen instead of a sequential scan and sort."
+      },
+      {
+        "session": "A",
+        "code": "CREATE INDEX tenant_events_latest_idx ON tenant_events (tenant_id, seq DESC);",
+        "note": "Indexes can be used by other sessions after this command commits."
+      },
+      {
+        "session": "B",
+        "code": "EXPLAIN (ANALYZE, BUFFERS) SELECT tenant_id, seq, payload FROM tenant_events WHERE tenant_id = 7 ORDER BY seq DESC LIMIT 5;",
+        "note": "Look for Index Scan using the compound index. Compare how far the database goes to find five matches."
+      },
+      {
+        "session": "B",
+        "code": "SELECT seq FROM tenant_events WHERE tenant_id = 7 ORDER BY seq DESC LIMIT 5;",
+        "note": "Check that the new access path returns the expected rows in the same order."
+      }
+    ]
+  },
+  {
+    "id": 3,
+    "title": "See one row through two snapshots",
+    "summary": "Use two concurrent transactions to trace a writer’s version, a pinned snapshot and a fresh read.",
+    "minutes": 24,
+    "level": "Intermediate",
+    "mode": "pg",
+    "explain": [
+      "The account starts with a committed balance of 100. An update writes a new row version. The writer can see its own new version, and the other connection’s ordinary SELECT can read the old version without waiting for the transaction to commit.",
+      "READ COMMITTED takes a new snapshot for each statement. REPEATABLE READ fixes the snapshot when the transaction first reads or writes data. Opening BEGIN alone does not take that first snapshot. In this exercise B records a statement while A’s change is uncommitted, then reads again after A commits without starting a new transaction.",
+      "The commands write observations into a separate table using INSERT … SELECT … RETURNING. Each observation records what that exact statement could see. The final query evaluates the stored observations after both sessions commit."
+    ],
+    "nodes": [
+      "Balance 100",
+      "A writes 70",
+      "B pins snapshot",
+      "A commits",
+      "B refreshes"
+    ],
+    "states": [
+      {
+        "label": "Initial",
+        "active": 0,
+        "detail": "Balance 100 is committed and visible."
+      },
+      {
+        "label": "Uncommitted",
+        "active": 1,
+        "detail": "A can read 70 after its update."
+      },
+      {
+        "label": "Pin snapshot",
+        "active": 2,
+        "detail": "B takes a REPEATABLE READ snapshot and still sees 100."
+      },
+      {
+        "label": "Commit writer",
+        "active": 3,
+        "detail": "A’s commit makes 70 visible to later snapshots. B’s snapshot is already fixed."
+      },
+      {
+        "label": "Read again",
+        "active": 4,
+        "detail": "B sees 70 after ending the old transaction and issuing a new statement."
+      }
+    ],
+    "task": "In A, begin a transaction, debit the account by 30 and record a-writer. In B, begin REPEATABLE READ and record b-before-commit. Commit A, record b-same-snapshot in B, commit B, then record b-new-snapshot in B. Read the four observations and explain each value.",
+    "hint": "Record a read with INSERT INTO mvcc_observations SELECT 'label', balance FROM mvcc_accounts WHERE id = 1 RETURNING *; B’s first such statement fixes its snapshot.",
+    "solution": "A observes 70 inside the writing transaction. B records 100 both before and after A commits while its snapshot remains open. A fresh statement in B sees 70.",
+    "experiment": "After Check, repeat with plain SELECT and a READ COMMITTED transaction in B. Have A change the balance again after B’s first read. Locate the point where the two isolation levels differ. Reset to restore the original values.",
+    "reflect": "Why can an old row version need to remain in the heap after the new version has committed?",
+    "question": "Why does B see 100 after A has successfully committed 70?",
+    "choices": [
+      "The UPDATE must be replayed on a standby before B can query.",
+      "B’s transaction already took its REPEATABLE READ snapshot.",
+      "A’s new balance is rolled back at COMMIT."
+    ],
+    "correct": 1,
+    "why": "REPEATABLE READ keeps using the earlier snapshot. A separately started snapshot can see the new committed version.",
+    "starter": {
+      "A": "SELECT * FROM mvcc_accounts;",
+      "B": "SHOW transaction_isolation;"
+    },
+    "seed": "CREATE TABLE mvcc_accounts (id integer PRIMARY KEY, balance integer NOT NULL);\nINSERT INTO mvcc_accounts VALUES (1,100);\nCREATE TABLE mvcc_observations (phase text PRIMARY KEY, balance integer NOT NULL);",
+    "checkSql": "SELECT (SELECT balance = 70 FROM mvcc_accounts WHERE id = 1)\nAND coalesce((SELECT jsonb_object_agg(phase,balance) = '{\"a-writer\":70,\"b-before-commit\":100,\"b-same-snapshot\":100,\"b-new-snapshot\":70}'::jsonb FROM mvcc_observations), false);",
+    "commands": [
+      {
+        "session": "A",
+        "code": "BEGIN;",
+        "note": "A starts a transaction; the change will remain uncommitted until the explicit COMMIT."
+      },
+      {
+        "session": "A",
+        "code": "UPDATE mvcc_accounts SET balance = balance - 30 WHERE id = 1 RETURNING *;",
+        "note": "A created the 70 version."
+      },
+      {
+        "session": "A",
+        "code": "INSERT INTO mvcc_observations SELECT 'a-writer', balance FROM mvcc_accounts WHERE id = 1 RETURNING *;",
+        "note": "A sees its own new version. This observation commits with the debit."
+      },
+      {
+        "session": "B",
+        "code": "BEGIN ISOLATION LEVEL REPEATABLE READ;",
+        "note": "Prepare B’s transaction. Its first data statement establishes the snapshot."
+      },
+      {
+        "session": "B",
+        "code": "INSERT INTO mvcc_observations SELECT 'b-before-commit', balance FROM mvcc_accounts WHERE id = 1 RETURNING *;",
+        "note": "B reads 100 while A is uncommitted. This ordinary read does not wait on A’s row lock."
+      },
+      {
+        "session": "A",
+        "code": "COMMIT;",
+        "note": "A’s new balance and observation become visible to new snapshots."
+      },
+      {
+        "session": "B",
+        "code": "INSERT INTO mvcc_observations SELECT 'b-same-snapshot', balance FROM mvcc_accounts WHERE id = 1 RETURNING *;",
+        "note": "B is still using its original snapshot and reads 100."
+      },
+      {
+        "session": "B",
+        "code": "COMMIT;",
+        "note": "End B’s transaction so another statement can establish a new snapshot."
+      },
+      {
+        "session": "B",
+        "code": "INSERT INTO mvcc_observations SELECT 'b-new-snapshot', balance FROM mvcc_accounts WHERE id = 1 RETURNING *;",
+        "note": "This statement sees 70. Both sessions now have committed their evidence."
+      },
+      {
+        "session": "A",
+        "code": "SELECT * FROM mvcc_observations ORDER BY phase;",
+        "note": "Inspect the four outcomes from a fresh statement."
+      }
+    ]
+  },
+  {
+    "id": 4,
+    "title": "Make old versions reclaimable and vacuum the table",
+    "summary": "Connect an old reader, heap space and a successful manual VACUUM.",
+    "minutes": 19,
+    "level": "Intermediate",
+    "mode": "pg",
+    "explain": [
+      "An update writes a new heap tuple version. An older snapshot may still need the previous version, so PostgreSQL keeps it until no relevant snapshot can see it. Autovacuum can eventually reclaim space, but this fixture turns off per-table autovacuum to make the manual step visible.",
+      "VACUUM processes reusable space inside the table and records maintenance statistics. It generally leaves the physical file at a similar size. The lab does not assume an exact n_dead_tup count: it is an estimate affected by statistics flushes and heap pruning. Compare the pinned reader’s result, verbose vacuum output and the manual vacuum counter instead."
+    ],
+    "nodes": [
+      "Original heap",
+      "Old snapshot",
+      "New versions",
+      "Vacuum"
+    ],
+    "states": [
+      {
+        "label": "Start",
+        "active": 0,
+        "detail": "500 live rows begin with revision 1."
+      },
+      {
+        "label": "Pin",
+        "active": 1,
+        "detail": "B takes a transaction snapshot before any change."
+      },
+      {
+        "label": "Update",
+        "active": 2,
+        "detail": "A makes revision 2 current while B still sees revision 1."
+      },
+      {
+        "label": "Reclaim",
+        "active": 3,
+        "detail": "B ends its snapshot and A runs VACUUM outside a transaction."
+      }
+    ],
+    "task": "In B, pin a REPEATABLE READ snapshot by reading revision counts. In A, advance all rows to revision 2. Verify B still sees revision 1. Commit B, then run VACUUM (VERBOSE, ANALYZE) vacuum_samples in A. Compare current revision counts and maintenance data from B.",
+    "hint": "VACUUM must be submitted as its own statement outside a transaction block. pg_stat_user_tables shows vacuum_count and last_vacuum.",
+    "solution": "B initially sees 500 revision-1 rows and keeps seeing them after A’s update. After B commits, VACUUM in A can reclaim old versions. B’s next statement sees 500 revision-2 rows and the manual maintenance record.",
+    "experiment": "Compare pg_relation_size('vacuum_samples') before and after vacuum. If size stays similar, explain how free space can still be available for reuse.",
+    "reflect": "Which observation tells you why the old versions cannot be reclaimed while B is open?",
+    "question": "What changes when B commits its old snapshot?",
+    "choices": [
+      "PostgreSQL must shrink the table file immediately.",
+      "Revision 2 becomes uncommitted again.",
+      "Versions needed only by B can become eligible for cleanup."
+    ],
+    "correct": 2,
+    "why": "Transaction completion releases the snapshot. Vacuum can reclaim versions once no remaining snapshot needs those versions.",
+    "starter": {
+      "A": "SELECT pg_relation_size('vacuum_samples');",
+      "B": "SELECT revision, count(*) FROM vacuum_samples GROUP BY revision;"
+    },
+    "seed": "CREATE TABLE vacuum_samples (id integer PRIMARY KEY, revision integer NOT NULL, payload text NOT NULL) WITH (autovacuum_enabled=false);\nINSERT INTO vacuum_samples SELECT n, 1, repeat('a',120) FROM generate_series(1,500) AS n;\nCREATE TABLE vacuum_evidence (phase text PRIMARY KEY, revision integer NOT NULL, rows_found bigint NOT NULL);",
+    "checkSql": "SELECT (SELECT count(*) = 500 AND min(revision) = 2 AND max(revision) = 2 FROM vacuum_samples)\nAND EXISTS (SELECT FROM vacuum_evidence WHERE phase = 'pinned' AND revision = 1 AND rows_found = 500)\nAND EXISTS (SELECT FROM pg_stat_user_tables WHERE relid = 'vacuum_samples'::regclass AND vacuum_count >= 1);",
+    "commands": [
+      {
+        "session": "B",
+        "code": "BEGIN ISOLATION LEVEL REPEATABLE READ;",
+        "note": "The following read establishes the transaction’s snapshot."
+      },
+      {
+        "session": "B",
+        "code": "SELECT revision, count(*) FROM vacuum_samples GROUP BY revision;",
+        "note": "Expect 500 revision-1 rows."
+      },
+      {
+        "session": "A",
+        "code": "UPDATE vacuum_samples SET revision = 2, payload = repeat('b',120);",
+        "note": "This autocommitted update produces new row versions."
+      },
+      {
+        "session": "B",
+        "code": "INSERT INTO vacuum_evidence SELECT 'pinned', revision, count(*) FROM vacuum_samples GROUP BY revision RETURNING *;",
+        "note": "A already committed, but B’s snapshot still sees all 500 revision-1 rows."
+      },
+      {
+        "session": "B",
+        "code": "COMMIT;",
+        "note": "Release the pinned snapshot and commit the observation."
+      },
+      {
+        "session": "A",
+        "code": "VACUUM (VERBOSE, ANALYZE) vacuum_samples;",
+        "note": "Submit as one standalone statement. Inspect the vacuum messages."
+      },
+      {
+        "session": "B",
+        "code": "SELECT vacuum_count, last_vacuum, n_live_tup, n_dead_tup FROM pg_stat_user_tables WHERE relid = 'vacuum_samples'::regclass;",
+        "note": "Inspect maintenance counters. Run it again from a new statement if a recent stats update has not appeared yet."
+      },
+      {
+        "session": "B",
+        "code": "SELECT revision, count(*) FROM vacuum_samples GROUP BY revision;",
+        "note": "A fresh snapshot now sees 500 revision-2 rows."
+      }
+    ]
+  },
+  {
+    "id": 5,
+    "title": "See how row locks change who can claim work",
+    "summary": "Use SKIP LOCKED to watch two workers safely claim separate jobs.",
+    "minutes": 18,
+    "level": "Intermediate",
+    "mode": "pg",
+    "explain": [
+      "SELECT … FOR UPDATE locks returned rows until the transaction ends. A second transaction attempting to lock the same row would typically wait. A plain SELECT can still see a committed version of a row under a lock.",
+      "SKIP LOCKED asks PostgreSQL to skip rows already locked by another transaction and keep scanning for other candidates. This is useful for queue consumers. It does not provide a complete view of pending rows and can work out of strict order. This lesson avoids intentionally blocking either terminal, so you can watch both transactions progress."
+    ],
+    "nodes": [
+      "Pending jobs",
+      "A locks 1",
+      "B skips 1",
+      "Results"
+    ],
+    "states": [
+      {
+        "label": "Start",
+        "active": 0,
+        "detail": "Two jobs are pending, ordered by ID."
+      },
+      {
+        "label": "Lock first",
+        "active": 1,
+        "detail": "A reserves row 1 and keeps its transaction open."
+      },
+      {
+        "label": "Skip",
+        "active": 2,
+        "detail": "B’s lock request skips row 1 and claims row 2."
+      },
+      {
+        "label": "Commit",
+        "active": 3,
+        "detail": "Both assignments become durable and visible to a fresh reader."
+      }
+    ],
+    "task": "Begin A and take a row lock on job 1 without immediately modifying it. In B, observe that a plain SELECT sees both jobs, then begin a transaction and claim the first available pending job with FOR UPDATE SKIP LOCKED. Label B’s claim 'B'. Label A’s job 'A', commit both transactions and verify the queue.",
+    "hint": "Use a CTE called candidate to select one pending job ORDER BY id LIMIT 1 FOR UPDATE SKIP LOCKED, followed by UPDATE … FROM candidate … RETURNING.",
+    "solution": "A locks job 1. B’s ordinary read still shows it as pending, but B’s SKIP LOCKED candidate is job 2. After both commits job 1 belongs to A and job 2 belongs to B.",
+    "experiment": "Reset and let A lock job 2 instead. Predict which job B takes when it orders by id. Then try SKIP LOCKED with both jobs locked by A and inspect the zero-row result.",
+    "reflect": "If B skips one or both eligible rows, why should it treat an empty result as temporary?",
+    "question": "Why can B’s ordinary SELECT return job 1 while its SKIP LOCKED query passes over job 1?",
+    "choices": [
+      "Ordinary SELECT implicitly commits A.",
+      "A lock restricts competing lockers; an ordinary read can see a committed row version.",
+      "SKIP LOCKED hides rows once they are physically deleted."
+    ],
+    "correct": 1,
+    "why": "A normal read and a request to lock a row have different rules. A’s lock prevents B from taking that row without changing visibility of the committed version.",
+    "starter": {
+      "A": "SELECT * FROM queue_jobs ORDER BY id;",
+      "B": "SELECT * FROM queue_jobs ORDER BY id;"
+    },
+    "seed": "CREATE TABLE queue_jobs (id integer PRIMARY KEY, job text NOT NULL, claimed_by text);\nINSERT INTO queue_jobs (id,job) VALUES (1,'export'),(2,'notify');",
+    "checkSql": "SELECT coalesce(jsonb_object_agg(id,claimed_by) = '{\"1\":\"A\",\"2\":\"B\"}'::jsonb, false) FROM queue_jobs;",
+    "commands": [
+      {
+        "session": "A",
+        "code": "BEGIN;",
+        "note": "A keeps its locks until the transaction ends."
+      },
+      {
+        "session": "A",
+        "code": "SELECT * FROM queue_jobs WHERE id = 1 FOR UPDATE;",
+        "note": "A now owns a row lock on job 1."
+      },
+      {
+        "session": "B",
+        "code": "SELECT * FROM queue_jobs ORDER BY id;",
+        "note": "An ordinary read sees both committed rows as pending."
+      },
+      {
+        "session": "B",
+        "code": "BEGIN;",
+        "note": "B’s claim will be a separate transaction."
+      },
+      {
+        "session": "B",
+        "code": "WITH candidate AS (\n  SELECT id FROM queue_jobs WHERE claimed_by IS NULL ORDER BY id LIMIT 1 FOR UPDATE SKIP LOCKED\n)\nUPDATE queue_jobs AS q SET claimed_by = 'B' FROM candidate WHERE q.id = candidate.id RETURNING q.*;",
+        "note": "B skips locked row 1 and claims row 2."
+      },
+      {
+        "session": "B",
+        "code": "COMMIT;",
+        "note": "Publish B’s claim."
+      },
+      {
+        "session": "A",
+        "code": "UPDATE queue_jobs SET claimed_by = 'A' WHERE id = 1 RETURNING *;",
+        "note": "Record A’s claim without contending with B’s row."
+      },
+      {
+        "session": "A",
+        "code": "COMMIT;",
+        "note": "Publish A’s claim too."
+      },
+      {
+        "session": "B",
+        "code": "SELECT * FROM queue_jobs ORDER BY id;",
+        "note": "Both claims are visible from B’s fresh statement."
+      }
+    ]
+  },
+  {
+    "id": 6,
+    "title": "Watch WAL advance through rollback and commit",
+    "summary": "Measure a WAL span and compare it with the actual transaction outcomes.",
+    "minutes": 19,
+    "level": "Intermediate",
+    "mode": "pg",
+    "explain": [
+      "An LSN is a position in the PostgreSQL WAL byte stream. On the lab primary pg_current_wal_insert_lsn() reports its current insertion position. pg_wal_lsn_diff gives distance in bytes between two positions.",
+      "An insert into a regular logged table can emit WAL before you commit. Rolling the transaction back makes its row invisible. It does not rewind WAL or erase earlier records. PostgreSQL recovery tracks transaction outcomes when deciding what is visible.",
+      "The position covers the whole server’s WAL stream, including this experiment’s evidence writes and background activity. The measured difference demonstrates advancement. It does not isolate the byte cost of the aborted operation or prove how far WAL has been flushed."
+    ],
+    "nodes": [
+      "Starting LSN",
+      "Uncommitted insert",
+      "Rollback",
+      "Committed insert"
+    ],
+    "states": [
+      {
+        "label": "Measure",
+        "active": 0,
+        "detail": "B records the insertion position before A starts."
+      },
+      {
+        "label": "Write",
+        "active": 1,
+        "detail": "A inserts a test row within a transaction."
+      },
+      {
+        "label": "Abort",
+        "active": 2,
+        "detail": "A rolls back. B observes a later position and no visible row."
+      },
+      {
+        "label": "Commit",
+        "active": 3,
+        "detail": "A commits a different row. Its key is visible to B."
+      }
+    ],
+    "task": "In B, record a before position. In A, insert a row labeled rolled-back inside BEGIN and roll it back. In B, verify the row is absent and record after-rollback. In A, commit another row labeled kept. Use B to compute the position difference.",
+    "hint": "Insert evidence with pg_current_wal_insert_lsn(). The wal_marks table stores pg_lsn values. SQL compares the after and before samples with pg_wal_lsn_diff.",
+    "solution": "The recorded WAL distance is positive while the rolled-back row is absent. The later committed row is visible to B. WAL advancement and row visibility answer different questions.",
+    "experiment": "Take two more LSN samples with no exercise writes between them. The distance may change from background activity. Explain what would need to be controlled to estimate a single transaction’s WAL cost.",
+    "reflect": "Why does comparing insert and flush positions answer a different question from checking whether a row is visible?",
+    "question": "After rollback, B sees no row but its sampled WAL insert position advanced. What follows?",
+    "choices": [
+      "The rollback failed because an LSN advanced.",
+      "All earlier WAL bytes are now overwritten.",
+      "The WAL byte stream advanced independently of whether the aborted row is visible."
+    ],
+    "correct": 2,
+    "why": "PostgreSQL records changes as they happen. Transaction outcome, rather than a backwards movement of WAL, controls visibility.",
+    "starter": {
+      "A": "SELECT pg_current_wal_insert_lsn();",
+      "B": "SELECT * FROM wal_rows;"
+    },
+    "seed": "CREATE TABLE wal_rows (id integer PRIMARY KEY, label text NOT NULL);\nCREATE TABLE wal_marks (phase text PRIMARY KEY, pos pg_lsn NOT NULL);",
+    "checkSql": "SELECT EXISTS (SELECT FROM wal_rows WHERE id = 2 AND label = 'kept')\nAND NOT EXISTS (SELECT FROM wal_rows WHERE id = 1)\nAND EXISTS (SELECT FROM wal_marks b CROSS JOIN wal_marks a WHERE b.phase = 'before' AND a.phase = 'after-rollback' AND pg_wal_lsn_diff(a.pos,b.pos) > 0);",
+    "commands": [
+      {
+        "session": "B",
+        "code": "INSERT INTO wal_marks VALUES ('before', pg_current_wal_insert_lsn()) RETURNING *;",
+        "note": "Record a starting point in the server’s log stream."
+      },
+      {
+        "session": "A",
+        "code": "BEGIN;",
+        "note": "A will abort this transaction deliberately."
+      },
+      {
+        "session": "A",
+        "code": "INSERT INTO wal_rows VALUES (1,'rolled-back') RETURNING *;",
+        "note": "The logged table receives an insert, still uncommitted."
+      },
+      {
+        "session": "B",
+        "code": "SELECT * FROM wal_rows;",
+        "note": "B cannot see the uncommitted row."
+      },
+      {
+        "session": "A",
+        "code": "ROLLBACK;",
+        "note": "Discard the row’s transaction outcome; the WAL position does not rewind."
+      },
+      {
+        "session": "B",
+        "code": "INSERT INTO wal_marks VALUES ('after-rollback', pg_current_wal_insert_lsn()) RETURNING *;",
+        "note": "Capture a later position."
+      },
+      {
+        "session": "B",
+        "code": "SELECT pg_wal_lsn_diff(a.pos,b.pos) AS advanced_bytes FROM wal_marks b CROSS JOIN wal_marks a WHERE b.phase = 'before' AND a.phase = 'after-rollback';",
+        "note": "Expect a positive distance, with size dependent on the server’s other activity."
+      },
+      {
+        "session": "A",
+        "code": "INSERT INTO wal_rows VALUES (2,'kept') RETURNING *;",
+        "note": "This standalone statement commits."
+      },
+      {
+        "session": "B",
+        "code": "SELECT * FROM wal_rows ORDER BY id;",
+        "note": "A fresh read returns only the kept row."
+      }
+    ]
+  }
+]

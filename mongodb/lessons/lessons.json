@@ -1,0 +1,146 @@
+[
+  {
+    "id": 1,
+    "title": "Documents and BSON",
+    "level": "Beginner",
+    "minutes": 10,
+    "summary": "Record the first order and see how MongoDB stores dates and enforces unique document IDs.",
+    "explain": [
+      "A MongoDB database contains collections. An order is a document in the orders collection. A document has named fields, and its _id identifies it within that collection.",
+      "MongoDB stores documents in BSON. A number, a string and a date can look similar when printed, but they have different BSON types. In mongosh, new Date() gives MongoDB a date value that it can compare and sort chronologically."
+    ],
+    "diagram": "practice database\n└── orders collection\n    └── document  _id → \"o1\"\n                  buyer → \"Mai\"\n                  total → 24                 (number)\n                  placedAt → new Date()      (date)",
+    "predict": "What do you expect findOne() to return for an empty collection? Once an order exists, what will happen if a second insert uses the same _id?",
+    "task": "Run db.getName() and db.orders.findOne(). Insert an order with _id \"o1\", buyer \"Mai\", numeric total 24, and placedAt set to the current date. Read it back with findOne().",
+    "hint": "Use db.orders.insertOne({ ... }). Write new Date() without quotes and give findOne() a filter on _id.",
+    "answer": "db.orders.insertOne({_id:\"o1\", buyer:\"Mai\", total:24, placedAt:new Date()})\ndb.orders.findOne({_id:\"o1\"})",
+    "experiment": "Try the same insert again with total changed to 99. Look for the duplicate-key error E11000, then read o1 to check its total.",
+    "reflect": "Why does a date value support operations that the same timestamp stored as a string may not? What happened to the original order when you reused its ID?"
+  },
+  {
+    "id": 2,
+    "title": "Find the next two orders",
+    "level": "Beginner",
+    "minutes": 10,
+    "summary": "Select the two largest qualifying orders with a filter, projection, sort and limit.",
+    "explain": [
+      "A filter decides which documents qualify. A projection decides which fields to return. MongoDB includes _id in an inclusion projection by default, so you can explicitly exclude it with _id: 0.",
+      "A cursor gives you access to the matching documents. Add sort() and limit() to request the desired order and size, then call toArray() to read the results into an array."
+    ],
+    "diagram": "orders → paid and total ≥ 20 → highest total first → first two\n                                                      ↓\n                                                buyer, total",
+    "predict": "Lan has an order worth 80 and Mai has one worth exactly 20. Which of those two orders should appear in your results?",
+    "task": "Inspect db.orders.find(). Find the two largest paid orders worth at least 20, highest first. Include only buyer and total. Save the resulting array in result.",
+    "hint": "Use find({status:\"paid\", total:{$gte:20}}, {...}). Use 1 to include fields, _id:0 to hide the ID, and -1 for descending sort. Finish with limit(2).toArray().",
+    "answer": "result = db.orders.find({status:\"paid\",total:{$gte:20}},{_id:0,buyer:1,total:1}).sort({total:-1}).limit(2).toArray()",
+    "experiment": "Run the query with $gt instead of $gte or with the opposite sort order. Leave off the result assignment so Check can still use your original array.",
+    "reflect": "Which operation kept Lan out? Why does changing from $gte to $gt remove an order?"
+  },
+  {
+    "id": 3,
+    "title": "Reserve the last units",
+    "level": "Beginner",
+    "minutes": 10,
+    "summary": "Use a conditional update to reserve stock and delete one discontinued item.",
+    "explain": [
+      "MongoDB applies an update to a single document atomically. Put the stock requirement in the update filter so it applies to the quantity at the time of the write.",
+      "$inc adjusts the current value by a relative amount. A negative increment subtracts stock, and matchedCount tells you whether the filter found a document. deleteOne() removes at most one matching document."
+    ],
+    "diagram": "tea stock = 5\n  first request for 3   5 ≥ 3 → matchedCount 1 → stock = 2\n  second request for 3  2 < 3 → matchedCount 0 → stock = 2",
+    "predict": "Two customers each want three teas. With five in stock, what should matchedCount be for each reservation?",
+    "task": "Read the stock with db.stock.find(). Reserve three teas using updateOne() with _id and a minimum quantity in its filter. Run that update twice and compare matchedCount. Use deleteOne() to remove the discontinued item. Keep the coffee.",
+    "hint": "Put _id:\"tea\" and qty:{$gte:3} in the filter. Tell $inc to decrement qty by 3. Match discontinued:true in deleteOne().",
+    "answer": "db.stock.updateOne({_id:\"tea\",qty:{$gte:3}},{$inc:{qty:-3}})\ndb.stock.updateOne({_id:\"tea\",qty:{$gte:3}},{$inc:{qty:-3}})\ndb.stock.deleteOne({discontinued:true})",
+    "experiment": "Try the tea reservation a third time and inspect the returned counts. Read the stock again to see whether the failed match changed anything.",
+    "reflect": "How could two customers both see five units if your application checked the quantity with a separate read before each write?"
+  },
+  {
+    "id": 4,
+    "title": "Which item matched?",
+    "level": "Beginner",
+    "minutes": 15,
+    "summary": "Use $elemMatch to require several conditions on the same embedded line item.",
+    "explain": [
+      "An order embeds its line items as an array of documents. A dotted path such as \"items.sku\" checks a field in that array. Two separate dotted predicates can be satisfied by different elements of the same array.",
+      "$elemMatch groups predicates so MongoDB must find one array element that satisfies all of them. Matching this way selects whole orders. The projection controls which fields you return from those orders."
+    ],
+    "diagram": "Order A   [ tea × 1 , coffee × 4 ]\n              sku ✓      qty ✓       dotted predicates match\n              qty ✗      sku ✗       no single element matches\n\nOrder B   [ tea × 3 ]\n            sku ✓ qty ✓              $elemMatch matches",
+    "predict": "Order A has one tea and four coffees. Will a tea predicate and a separate quantity predicate match that order?",
+    "task": "Inspect db.orders.find(). Try db.orders.find({\"items.sku\":\"tea\",\"items.qty\":{$gte:3}}). Then find orders with at least three teas on one line. Save an array of documents containing only _id in result.",
+    "hint": "Use {items:{$elemMatch:{...}}}. Put the SKU and quantity conditions inside $elemMatch, then project {_id:1}.",
+    "answer": "result = db.orders.find({items:{$elemMatch:{sku:\"tea\",qty:{$gte:3}}}},{_id:1}).toArray()",
+    "experiment": "Run the $elemMatch query for coffee instead of tea, without assigning to result. Explain why a pending order can still qualify.",
+    "reflect": "If a buyer bought two teas on one line and one tea on another, would this query match? What requirement would need to change?"
+  },
+  {
+    "id": 5,
+    "title": "Where did revenue come from?",
+    "level": "Intermediate",
+    "minutes": 15,
+    "summary": "Build a pipeline that converts paid orders into line items and totals revenue by SKU.",
+    "explain": [
+      "Each stage of an aggregation pipeline passes documents to the next stage. Use $match to select paid orders, then $unwind to emit one document per line item.",
+      "In $group, the _id expression determines the grouping key. Sum quantity times unit price for each SKU. A string that starts with $ references a field in the current document."
+    ],
+    "diagram": "2 paid orders   →   3 line documents    →   2 grouped totals\n                    tea       1 × 3         coffee       20\n                    coffee    4 × 5         tea          12\n                    tea       3 × 3",
+    "predict": "Two orders are paid. How many rows will you have after unwinding their items, and how many groups should be left?",
+    "task": "Inspect db.orders.find(). Compute paid revenue per SKU. Each line contributes quantity times unit price. Return documents shaped like {_id: <sku>, revenue: <number>}, sorted by revenue descending, and save the array in result.",
+    "hint": "Use aggregate([...]).toArray(). Start with $match, then $unwind:\"$items\". Group by \"$items.sku\" and use $sum of $multiply on \"$items.qty\" and \"$items.price\". Sort by revenue.",
+    "answer": "result = db.orders.aggregate([\n  {$match:{status:\"paid\"}},\n  {$unwind:\"$items\"},\n  {$group:{_id:\"$items.sku\",revenue:{$sum:{$multiply:[\"$items.qty\",\"$items.price\"]}}}},\n  {$sort:{revenue:-1}}\n]).toArray()",
+    "experiment": "Run the pipeline after adding each stage. Then try adding lines:{$sum:1} to $group in a separate query and compare the resulting count for tea with its total quantity.",
+    "reflect": "If you wanted to count paid orders, at which point would you count? How would that differ from summing 1 after $unwind?"
+  },
+  {
+    "id": 6,
+    "title": "Make a read cheaper",
+    "level": "Intermediate",
+    "minutes": 15,
+    "summary": "Use execution statistics to measure how index key order shapes a query.",
+    "explain": [
+      "The query fetches the five newest events for tenant 7. plan() runs it with execution statistics. nReturned counts results, totalDocsExamined counts document reads, and totalKeysExamined counts index entries visited.",
+      "An index on tenant and seq groups a tenant’s events together. With seq descending inside each tenant, the query can jump to tenant 7 and read its newest entries in order."
+    ],
+    "diagram": "{tenant:1, seq:-1}\n tenant 6  ...\n tenant 7  9907 → 9807 → 9707 → 9607 → 9507   stop at five\n tenant 8  ...",
+    "predict": "Five documents come back either way. If the collection has no query-specific index, how many documents might the server need to examine to find the newest five?",
+    "task": "Run plan() for db.events.find({tenant:7}).sort({seq:-1}).limit(5). Record its three counters. Create a compound index with tenant ascending and seq descending, then rerun plan() and compare the counters.",
+    "hint": "Call db.events.createIndex() with the key order you want. Put the field filtered by equality first, then the field being sorted.",
+    "answer": "plan()\ndb.events.createIndex({tenant:1,seq:-1})\nplan()",
+    "experiment": "On a reset, try {seq:-1,tenant:1} first and compare plan(). The query can use that sort order, but the entries for tenant 7 are spread through it. Add the requested index and compare again.",
+    "reflect": "Which counters tell you why one index is more efficient? What additional work does MongoDB do as new indexed events arrive?"
+  },
+  {
+    "id": 7,
+    "title": "Transfer without losing money",
+    "level": "Intermediate",
+    "minutes": 20,
+    "summary": "See how rollback, commit and session visibility affect a transfer between documents.",
+    "explain": [
+      "A transfer changes two account documents. A transaction lets you commit both changes together or abort them together. The lab uses a one-member replica set, which supports transactions.",
+      "The lab provides a session named s and a collection handle named accounts tied to that session. Use accounts within the transaction. Read through db.accounts to see what an independent reader sees."
+    ],
+    "diagram": "                           session   outside reader\nA gets debited by 30       A = 70    A = 100\nAbort                      A = 100   A = 100\nDebit A, credit B, commit  A = 70    A = 70\n                           B = 50    B = 50",
+    "predict": "When the session has debited A but has yet to commit, what will each reader see? What should A's balance be after an abort?",
+    "task": "Inspect db.accounts.find(). Start a transaction and debit A by 30 with accounts. Compare A in accounts and db.accounts. Abort and verify A is still at 100. Start a new transaction, debit A by 30, credit B by 30 and commit.",
+    "hint": "Use s.startTransaction(), s.abortTransaction() and s.commitTransaction(). Use $inc for the debit and credit. Keep all transactional updates on accounts.",
+    "answer": "s.startTransaction()\naccounts.updateOne({_id:\"A\"},{$inc:{balance:-30}})\naccounts.findOne({_id:\"A\"})\ndb.accounts.findOne({_id:\"A\"})\ns.abortTransaction()\ndb.accounts.findOne({_id:\"A\"})\ns.startTransaction()\naccounts.updateOne({_id:\"A\"},{$inc:{balance:-30}})\naccounts.updateOne({_id:\"B\"},{$inc:{balance:30}})\ns.commitTransaction()",
+    "experiment": "Reset and repeat the experiment, aborting after both the debit and credit. Read both balances, then commit a new transfer to finish the exercise.",
+    "reflect": "What happens to the total balance when the transfer commits? How would you apply a sufficient-funds condition before crediting B?"
+  },
+  {
+    "id": 8,
+    "title": "Catch a new order",
+    "level": "Intermediate",
+    "minutes": 15,
+    "summary": "Open a change stream and capture a document insert along with its resume token.",
+    "explain": [
+      "A collection change stream reports operations as they happen. A copy process can watch for writes while it reads existing documents, then apply the reported changes. Use tryNext() to allow an empty read on a quiet stream.",
+      "The event’s documentKey identifies the affected order. For an insert, fullDocument includes the inserted order. The event’s own _id is a resume token that represents a position in the stream."
+    ],
+    "diagram": "watch orders → establish cursor → insert order \"late\" → read event\n                                                         ├─ documentKey._id  \"late\"\n                                                         ├─ fullDocument     order\n                                                         └─ _id              resume token",
+    "predict": "If you insert the order before opening the stream, should a fresh watch without a resume position emit that earlier insert?",
+    "task": "Open a change stream on orders and save it in stream. Call stream.tryNext() to establish the cursor. Then insert {_id:\"late\",total:42}. Save the insert event in result. Inspect operationType, documentKey, fullDocument and _id.",
+    "hint": "Use db.orders.watch([],{maxAwaitTimeMS:500}). After the insert, assign result = stream.tryNext(). Retry if it returns null. Reset if you inserted before establishing the cursor.",
+    "answer": "stream = db.orders.watch([],{maxAwaitTimeMS:500})\nstream.tryNext()\ndb.orders.insertOne({_id:\"late\",total:42})\nfor (let attempt = 0; attempt < 6 && !result; attempt++) { result = stream.tryNext() }\nresult",
+    "experiment": "Compare result with db.orders.findOne({_id:\"late\"}). Try stream.close() when you are done reading events.",
+    "reflect": "Which identifier would you save to resume the change stream later? Which identifier would you use to look up the order?"
+  }
+]
