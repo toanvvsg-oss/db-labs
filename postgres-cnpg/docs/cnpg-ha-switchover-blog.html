@@ -1283,7 +1283,7 @@
       <div class="section-eyebrow">Section 01 · Environment &amp; Topology</div>
       <h2>The 3-Node Lab Rig &amp; Synchronous Quorum Setup</h2>
       <p>
-        All workloads ran inside a local 3-node <code>kind</code> cluster (<code>cnpg-lab</code>) hosted from <code>/home/toan/Work/platform-engineering/cnpg-switchover-lab</code>. The PostgreSQL cluster <code>pg-lab</code> consists of three instances (<code>pg-lab-1</code>, <code>pg-lab-2</code>, and <code>pg-lab-3</code>) using PostgreSQL 17 with synchronous quorum replication configured as <code>any 1</code>—meaning every write transaction requires WAL confirmation from the primary's local disk plus at least one of the two standbys before returning <code>COMMIT</code>.
+        All workloads ran inside a local 3-node <code>kind</code> cluster (<code>cnpg-lab</code>) hosted from <code>./postgres-cnpg</code>. The PostgreSQL cluster <code>pg-lab</code> consists of three instances (<code>pg-lab-1</code>, <code>pg-lab-2</code>, and <code>pg-lab-3</code>) using PostgreSQL 17 with synchronous quorum replication configured as <code>any 1</code>—meaning every write transaction requires WAL confirmation from the primary's local disk plus at least one of the two standbys before returning <code>COMMIT</code>.
       </p>
 
       <div class="diagram-card">
@@ -1939,8 +1939,8 @@
     </section>
 
     <footer class="post-footer">
-      <span>Source report: <code>/home/toan/Dropbox/home-omarchy-docs/CNPG-Switchover-Lab-Report.md</code></span>
-      <span>Lab workspace: <code>/home/toan/Work/platform-engineering/cnpg-switchover-lab</code></span>
+      <span>Source report: <code>./docs/CNPG-Switchover-Lab-Report.md</code></span>
+      <span>Lab workspace: <code>./postgres-cnpg</code></span>
     </footer>
   </main>
 

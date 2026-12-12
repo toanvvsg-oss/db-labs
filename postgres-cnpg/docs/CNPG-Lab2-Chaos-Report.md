@@ -1,7 +1,7 @@
 # CloudNativePG Lab 2: Chaos & Split-Brain Report
 
 **Date:** 2026-12-12  
-**Lab Script:** `/home/toan/Work/platform-engineering/cnpg-switchover-lab/run-chaos-lab.sh`  
+**Lab Script:** `./postgres-cnpg/labs/07-chaos-split-brain.sh`  
 **Status:** **PASS — Zero data loss & zero split-brain under network latency, primary partition, and fencing**
 
 ---

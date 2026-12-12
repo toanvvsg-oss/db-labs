@@ -1,7 +1,7 @@
 # CloudNativePG Lab 1: Point-in-Time Recovery (PITR) After Accidental `DROP TABLE`
 
 **Date:** 2026-12-12  
-**Lab Directory:** `/home/toan/Work/platform-engineering/cnpg-switchover-lab`  
+**Lab Directory:** `./postgres-cnpg`  
 **Status:** **PASS — 750/750 rows recovered (`0` checksum errors)**
 
 ---

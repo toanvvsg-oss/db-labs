@@ -1,74 +1,23 @@
-# CloudNativePG HA, PITR, Chaos & High-Scale Labs (`cnpg-ha-lab`)
+# `db-labs` — Hands-On Database HA, DR, Chaos & Scaling Labs
 
-Hands-on Kubernetes PostgreSQL high-availability, disaster recovery, chaos engineering, and write-scaling labs built with **CloudNativePG (`v1.31.0`)**, **PostgreSQL 17**, **PgBouncer**, **MinIO (S3)**, **Redpanda**, **Prometheus + Grafana**, **Kind (`v0.33.0`)**, and **CockroachDB (`v24.3.6`)**.
-
----
-
-## Completed Labs & Results
-
-| Lab | Scenario | Key Outcome | Report |
-| :--- | :--- | :--- | :--- |
-| **Lab 0** | Planned Switchover, Hard `SIGKILL` Failover, `pgbench` Limits, PgBouncer Pooler & Grafana | `0` lost ACKed writes; `2.17s` hard failover (`17.62s` under 14.69 MB WAL storm); PgBouncer scaled `80` crash → `200` clients (`0` errs, `81 → 26` PG backends) | [CNPG-Switchover-Lab-Report.md](./docs/CNPG-Switchover-Lab-Report.md) · [HTML Blog](./docs/cnpg-ha-switchover-blog.html) |
-| **Lab 1** | PITR Disaster Recovery (`DROP TABLE`) with MinIO S3 & Barman | Restored `pg-lab-pitr` in `25.92s` to 3.35s before `DROP TABLE`; **`750 / 750`** rows recovered, `0` MD5 errors | [CNPG-Lab1-PITR-Report.md](./docs/CNPG-Lab1-PITR-Report.md) |
-| **Lab 2** | Chaos & Split-Brain (`tc netem` latency + `iptables` primary partition + CNPG fencing) | `0ms: 962.14 TPS` → `50ms: 128.35 TPS` → `150ms: 45.83 TPS`; partition failover `55.70s` (`0` lost, `0` split-brain); fencing verified | [CNPG-Lab2-Chaos-Report.md](./docs/CNPG-Lab2-Chaos-Report.md) |
-| **Lab 3** | High-Throughput Write Scaling (Redpanda + Micro-Batch `COPY`) | `1,045.9 rows/s` single-row `INSERT` → **`68,583.2 rows/s` E2E (`65.6×`)** / **`179,416.0 rows/s` DB-only (`171.5×`)**, `0` lag | [CNPG-Lab3-Scaling-Report.md](./docs/CNPG-Lab3-Scaling-Report.md) |
-| **Lab 4** | Multi-Shard CNPG vs 3-Node CockroachDB (`16`-thread ACID + node kill) | 2-Shard CNPG: `1,753.2 TPS` (`9.08 ms`, `0` errs on Shard 2 when Shard 1 killed) vs CockroachDB: `2,486.2 TPS` (`6.42 ms`, `11` errs on kill, `0` lost) | [CNPG-Lab4-Comparison-Guide.md](./docs/CNPG-Lab4-Comparison-Guide.md) |
-
-- **Master Roadmap:** [CNPG-Master-Lab-Plan.md](./docs/CNPG-Master-Lab-Plan.md)
+A practical collection of Kubernetes database engineering labs verifying real RPO=0 durability, RTO under failure, throughput scaling limits, and multi-engine trade-offs on local `kind` clusters.
 
 ---
 
-## Grafana Screenshots
+## Lab Modules
 
-- **PgBouncer Before vs After (81 RED → 26 GREEN PG Backends):** [Before](./docs/cnpg-dashboard-before.png) · [After](./docs/cnpg-dashboard-after.png)
-- **Lab 2 Chaos (`tc netem` & Primary Partition):** [Latency](./docs/cnpg-lab2-latency.png) · [Partition & Failover](./docs/cnpg-lab2-partition.png)
-- **Lab 3 Redpanda + `COPY` WAL Spike:** [Redpanda COPY](./docs/cnpg-lab3-redpanda-copy.png)
-
----
-
-## Repository Contents
-
-### Manifests & Images
-- `mise.toml` — Pins `kind@0.33.0` and `kubectl@1.37.3`
-- `kind-config.yaml` — 3-node kind cluster (`1` control-plane + `2` workers)
-- `pg-cluster.yaml` — 3-instance tuned PostgreSQL 17 CNPG `Cluster` (`any 1` sync quorum + S3 archiving)
-- `pooler-rw.yaml` — 2-replica CNPG `Pooler` (PgBouncer in `transaction` mode)
-- `monitoring.yaml` — Prometheus `v3.2.1` + Grafana `11.5.2` + auto-provisioned CNPG dashboard
-- `Dockerfile.pg17-barman` — `postgres:17-bookworm` + `barman-cli-cloud`
-- `minio.yaml` — Local MinIO S3 (`cgr.dev/chainguard/minio:latest`) + credentials Secret
-- `redpanda.yaml` — Redpanda `v24.3.7` broker + Python Kafka benchmark pod
-- `sharded-cnpg.yaml` — 2-shard synchronous CNPG setup (`pg-shard-1`, `pg-shard-2`)
-- `cockroachdb.yaml` — 3-node CockroachDB `v24.3.6` StatefulSet
-
-### Test & Benchmark Scripts
-- `run-switchover-test.sh` — Planned switchover write simulation
-- `run-hard-failover-test.sh` — 8-worker checksummed write storm + primary `SIGKILL`
-- `run-pgbench-limit.sh` — `pgbench` TPC-B concurrency sweep (`8 → 64` clients)
-- `run-heavy-wal-failover.sh` — `pgbench` 24c + 16× 4KB writers + primary `SIGKILL`
-- `run-quorum-limit-test.sh` — Quorum boundary (`1` vs `2` standbys killed, `IPC/SyncRep`)
-- `run-pitr-lab.sh` — Base backup, `DROP TABLE`, declarative PITR restore & MD5 check
-- `run-chaos-lab.sh` — `tc netem` latency sweep + `iptables` primary partition + fencing
-- `run-redpanda-copy-lab.sh` — Single-row `INSERT` baseline vs Redpanda + micro-batch `COPY`
-- `run-sharded-cnpg-lab.sh` — 2-shard CNPG throughput + shard blast-radius isolation test
-- `run-crdb-lab.sh` — 3-node CockroachDB throughput + node-kill test
+| Module | Stack | Status | Guide |
+| :--- | :--- | :---: | :--- |
+| **`postgres-cnpg/`** | CloudNativePG `v1.31.0`, PostgreSQL 17, PgBouncer, MinIO S3, Redpanda, Prometheus + Grafana, CockroachDB `v24.3.6` | **Complete (Labs 0–4)** | [postgres-cnpg/README.md](./postgres-cnpg/README.md) |
+| **`mongodb/`** | Percona Operator for MongoDB, PBM PITR, Redpanda + `bulk_write`, Sharded `mongos` | *Planned* | — |
+| **`fundamentals/`** | WAL, MVCC, vacuum, B-tree vs LSM-tree, lock contention, isolation levels | *Planned* | — |
 
 ---
 
-## Quickstart
+## Highlights from `postgres-cnpg/`
 
-```bash
-mise trust
-mise exec -- kind create cluster --config kind-config.yaml
-mise exec -- kubectl apply --server-side -f \
-  https://raw.githubusercontent.com/cloudnative-pg/cloudnative-pg/release-1.31/releases/cnpg-1.31.0.yaml
-mise exec -- kubectl apply -f monitoring.yaml
-mise exec -- kubectl apply -f pg-cluster.yaml
-mise exec -- kubectl apply -f pooler-rw.yaml
-```
-
-View Grafana dashboard:
-
-```bash
-mise exec -- kubectl port-forward -n monitoring svc/grafana 3000:3000
-# Open http://localhost:3000/d/cnpg-lab
-```
+- **Zero Committed Data Loss (`RPO = 0`):** Confirmed across planned switchovers (`3.13s–3.15s`), primary `SIGKILL` (`2.17s` promotion), heavy WAL storms (`14.69 MB` WAL, `17.62s` promotion), and silent `iptables` network partitions (`55.70s` promotion, zero split-brain).
+- **PgBouncer Connection Pooling:** Scaled from a hard crash at `80` direct connections to **`200` concurrent clients with `0` failed transactions**, reducing PostgreSQL backends by **3.1× (`81 → 26`)**.
+- **Point-in-Time Recovery (PITR):** Restored **`750 / 750`** checksummed rows in `25.92s` after an accidental `DROP TABLE` using Barman + MinIO S3.
+- **Redpanda + Micro-Batch `COPY`:** Accelerated ingest from `1,045.9 rows/s` (single-row ACID `INSERT`) to **`68,583.2 rows/s` end-to-end (`65.6×`)** / **`179,416.0 rows/s` DB-only (`171.5×`)** with `0` replication lag.
+- **2-Shard CNPG vs CockroachDB:** Measured `1,753.2 TPS` (`9.08 ms`, `0` errors on healthy shard during primary kill) vs `2,486.2 TPS` (`6.42 ms`, `11` transient errors on node kill).

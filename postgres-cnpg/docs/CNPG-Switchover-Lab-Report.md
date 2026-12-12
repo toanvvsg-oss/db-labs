@@ -1,7 +1,7 @@
 # CloudNativePG HA, Zero-Data-Loss & Limit Testing Report
 
 **Date:** 2026-12-11
-**Lab Directory:** `/home/toan/Work/platform-engineering/cnpg-switchover-lab`
+**Lab Directory:** `./postgres-cnpg`
 
 ---
 

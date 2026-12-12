@@ -1,7 +1,7 @@
 # CloudNativePG Lab 3: High-Throughput Write Scaling (Redpanda + Micro-Batch `COPY`)
 
 **Date:** 2026-12-12  
-**Lab Script:** `/home/toan/Work/platform-engineering/cnpg-switchover-lab/run-redpanda-copy-lab.sh`  
+**Lab Script:** `./postgres-cnpg/labs/08-redpanda-copy.sh`  
 **Status:** **PASS — 100,000 / 100,000 events ingested (`65.6×` E2E / `171.5×` DB-only speedup) with `0` lag**
 
 ---

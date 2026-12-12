@@ -1,7 +1,7 @@
 # CloudNativePG & High-Scale Database Lab Roadmap
 
-**Workspace:** `/home/toan/Work/platform-engineering/cnpg-switchover-lab`
-**Docs Folder:** `/home/toan/Dropbox/home-omarchy-docs/`
+**Workspace:** `./postgres-cnpg`
+**Docs Folder:** `./docs/`
 
 ---
 
