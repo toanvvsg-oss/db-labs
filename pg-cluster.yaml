@@ -1,0 +1,38 @@
+apiVersion: postgresql.cnpg.io/v1
+kind: Cluster
+metadata:
+  name: pg-lab
+spec:
+  instances: 3
+  imageName: docker.io/library/pg17-barman:17-bookworm
+  imagePullPolicy: Never
+  postgresUID: 999
+  postgresGID: 999
+  postgresql:
+    parameters:
+      shared_buffers: "512MB"
+      effective_cache_size: "1GB"
+      wal_buffers: "16MB"
+      max_wal_size: "2GB"
+      checkpoint_completion_target: "0.9"
+      random_page_cost: "1.1"
+      max_connections: "200"
+    synchronous:
+      method: any
+      number: 1
+  storage:
+    size: 1Gi
+  backup:
+    retentionPolicy: "7d"
+    barmanObjectStore:
+      destinationPath: s3://pg-backups/
+      endpointURL: http://minio.default.svc.cluster.local:9000
+      s3Credentials:
+        accessKeyId:
+          name: minio-creds
+          key: ACCESS_KEY_ID
+        secretAccessKey:
+          name: minio-creds
+          key: ACCESS_SECRET_KEY
+      wal:
+        compression: gzip

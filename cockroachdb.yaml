@@ -1,0 +1,94 @@
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: crdb-lab
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: cockroachdb
+  namespace: crdb-lab
+  labels:
+    app: cockroachdb
+spec:
+  clusterIP: None
+  publishNotReadyAddresses: true
+  selector:
+    app: cockroachdb
+  ports:
+    - name: grpc
+      port: 26257
+      targetPort: 26257
+    - name: http
+      port: 8080
+      targetPort: 8080
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: cockroachdb-public
+  namespace: crdb-lab
+  labels:
+    app: cockroachdb
+spec:
+  selector:
+    app: cockroachdb
+  ports:
+    - name: grpc
+      port: 26257
+      targetPort: 26257
+    - name: http
+      port: 8080
+      targetPort: 8080
+---
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  name: cockroachdb
+  namespace: crdb-lab
+spec:
+  serviceName: cockroachdb
+  replicas: 3
+  podManagementPolicy: Parallel
+  selector:
+    matchLabels:
+      app: cockroachdb
+  template:
+    metadata:
+      labels:
+        app: cockroachdb
+    spec:
+      containers:
+        - name: cockroachdb
+          image: cockroachdb/cockroach:v24.3.6
+          env:
+            - name: POD_NAME
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.name
+          command:
+            - /cockroach/cockroach
+            - start
+            - --insecure
+            - --advertise-addr=$(POD_NAME).cockroachdb.crdb-lab.svc.cluster.local
+            - --join=cockroachdb-0.cockroachdb.crdb-lab.svc.cluster.local,cockroachdb-1.cockroachdb.crdb-lab.svc.cluster.local,cockroachdb-2.cockroachdb.crdb-lab.svc.cluster.local
+            - --cache=256MiB
+            - --max-sql-memory=256MiB
+          ports:
+            - containerPort: 26257
+              name: grpc
+            - containerPort: 8080
+              name: http
+          readinessProbe:
+            httpGet:
+              path: /health?ready=1
+              port: 8080
+            initialDelaySeconds: 5
+            periodSeconds: 3
+            failureThreshold: 2
+          volumeMounts:
+            - name: datadir
+              mountPath: /cockroach/cockroach-data
+      volumes:
+        - name: datadir
+          emptyDir: {}

@@ -1,0 +1,44 @@
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: sharded-cnpg
+---
+apiVersion: postgresql.cnpg.io/v1
+kind: Cluster
+metadata:
+  name: pg-shard-1
+  namespace: sharded-cnpg
+spec:
+  instances: 2
+  imageName: docker.io/library/pg17-barman:17-bookworm
+  imagePullPolicy: Never
+  postgresUID: 999
+  postgresGID: 999
+  postgresql:
+    parameters:
+      shared_buffers: "128MB"
+    synchronous:
+      method: any
+      number: 1
+  storage:
+    size: 512Mi
+---
+apiVersion: postgresql.cnpg.io/v1
+kind: Cluster
+metadata:
+  name: pg-shard-2
+  namespace: sharded-cnpg
+spec:
+  instances: 2
+  imageName: docker.io/library/pg17-barman:17-bookworm
+  imagePullPolicy: Never
+  postgresUID: 999
+  postgresGID: 999
+  postgresql:
+    parameters:
+      shared_buffers: "128MB"
+    synchronous:
+      method: any
+      number: 1
+  storage:
+    size: 512Mi

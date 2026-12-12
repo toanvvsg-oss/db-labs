@@ -1,0 +1,2040 @@
+<!DOCTYPE html>
+<html lang="en" data-theme="light">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Zero-Data-Loss PostgreSQL on Kubernetes: CloudNativePG Switchover, Quorum &amp; PgBouncer Limits</title>
+  <style>
+    :root {
+      --bg: #f8fafc;
+      --surface: #ffffff;
+      --surface-alt: #f1f5f9;
+      --surface-elevated: #ffffff;
+      --text: #0f172a;
+      --text-secondary: #334155;
+      --text-muted: #64748b;
+      --border: #e2e8f0;
+      --border-strong: #cbd5e1;
+      --accent: #2563eb;
+      --accent-hover: #1d4ed8;
+      --accent-soft: rgba(37, 99, 235, 0.08);
+      --accent-border: rgba(37, 99, 235, 0.24);
+      --green: #059669;
+      --green-soft: rgba(5, 150, 105, 0.09);
+      --green-border: rgba(5, 150, 105, 0.26);
+      --amber: #b45309;
+      --amber-soft: rgba(217, 119, 6, 0.09);
+      --amber-border: rgba(217, 119, 6, 0.26);
+      --red: #dc2626;
+      --red-soft: rgba(220, 38, 38, 0.09);
+      --red-border: rgba(220, 38, 38, 0.26);
+      --purple: #7c3aed;
+      --purple-soft: rgba(124, 58, 237, 0.09);
+      --purple-border: rgba(124, 58, 237, 0.24);
+      --code-bg: #f1f5f9;
+      --code-text: #0f172a;
+      --pre-bg: #0f172a;
+      --pre-text: #e2e8f0;
+      --header-bg: rgba(248, 250, 252, 0.86);
+      --shadow-sm: 0 1px 2px rgba(15, 23, 42, 0.04);
+      --shadow-md: 0 10px 28px -8px rgba(15, 23, 42, 0.08), 0 2px 6px -1px rgba(15, 23, 42, 0.04);
+      --radius-sm: 6px;
+      --radius-md: 10px;
+      --radius-lg: 14px;
+      --font-sans: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "Helvetica Neue", Arial, "Noto Sans", sans-serif;
+      --font-mono: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, "Liberation Mono", "Courier New", monospace;
+    }
+
+    [data-theme="dark"] {
+      --bg: #0b1120;
+      --surface: #111827;
+      --surface-alt: #1e293b;
+      --surface-elevated: #172033;
+      --text: #f1f5f9;
+      --text-secondary: #cbd5e1;
+      --text-muted: #94a3b8;
+      --border: #1e293b;
+      --border-strong: #334155;
+      --accent: #60a5fa;
+      --accent-hover: #93c5fd;
+      --accent-soft: rgba(96, 165, 250, 0.12);
+      --accent-border: rgba(96, 165, 250, 0.30);
+      --green: #34d399;
+      --green-soft: rgba(52, 211, 153, 0.12);
+      --green-border: rgba(52, 211, 153, 0.30);
+      --amber: #fbbf24;
+      --amber-soft: rgba(251, 191, 36, 0.12);
+      --amber-border: rgba(251, 191, 36, 0.30);
+      --red: #f87171;
+      --red-soft: rgba(248, 113, 113, 0.12);
+      --red-border: rgba(248, 113, 113, 0.30);
+      --purple: #a78bfa;
+      --purple-soft: rgba(167, 139, 250, 0.12);
+      --purple-border: rgba(167, 139, 250, 0.30);
+      --code-bg: #1e293b;
+      --code-text: #e2e8f0;
+      --pre-bg: #070b14;
+      --pre-text: #e2e8f0;
+      --header-bg: rgba(11, 17, 32, 0.86);
+      --shadow-sm: 0 1px 2px rgba(0, 0, 0, 0.3);
+      --shadow-md: 0 12px 32px -8px rgba(0, 0, 0, 0.5);
+    }
+
+    *, *::before, *::after {
+      box-sizing: border-box;
+    }
+
+    html {
+      scroll-behavior: smooth;
+      -webkit-text-size-adjust: 100%;
+    }
+
+    body {
+      margin: 0;
+      background-color: var(--bg);
+      color: var(--text);
+      font-family: var(--font-sans);
+      font-size: 16.5px;
+      line-height: 1.72;
+      -webkit-font-smoothing: antialiased;
+      -moz-osx-font-smoothing: grayscale;
+      transition: background-color 0.2s ease, color 0.2s ease;
+    }
+
+    /* Reading progress indicator */
+    .progress-bar {
+      position: fixed;
+      top: 0;
+      left: 0;
+      width: 0%;
+      height: 3px;
+      background: linear-gradient(90deg, var(--accent), var(--green));
+      z-index: 100;
+      transition: width 0.08s linear;
+    }
+
+    /* Top navigation bar */
+    .topbar {
+      position: sticky;
+      top: 0;
+      z-index: 50;
+      background: var(--header-bg);
+      backdrop-filter: blur(12px);
+      -webkit-backdrop-filter: blur(12px);
+      border-bottom: 1px solid var(--border);
+    }
+
+    .topbar-inner {
+      max-width: 820px;
+      margin: 0 auto;
+      padding: 0.7rem 1.5rem;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 1rem;
+    }
+
+    .brand {
+      display: inline-flex;
+      align-items: center;
+      gap: 0.55rem;
+      font-family: var(--font-mono);
+      font-size: 0.78rem;
+      font-weight: 600;
+      letter-spacing: 0.03em;
+      color: var(--text-muted);
+      text-decoration: none;
+      white-space: nowrap;
+    }
+
+    .brand-dot {
+      width: 8px;
+      height: 8px;
+      border-radius: 50%;
+      background: var(--green);
+      box-shadow: 0 0 0 3px var(--green-soft);
+      flex-shrink: 0;
+    }
+
+    .nav-links {
+      display: flex;
+      align-items: center;
+      gap: 1.15rem;
+    }
+
+    .nav-links a {
+      font-size: 0.84rem;
+      font-weight: 500;
+      color: var(--text-muted);
+      text-decoration: none;
+      transition: color 0.15s ease;
+    }
+
+    .nav-links a:hover {
+      color: var(--text);
+    }
+
+    .theme-btn {
+      display: inline-flex;
+      align-items: center;
+      gap: 0.4rem;
+      padding: 0.36rem 0.72rem;
+      border-radius: 999px;
+      border: 1px solid var(--border-strong);
+      background: var(--surface);
+      color: var(--text-secondary);
+      font-family: var(--font-sans);
+      font-size: 0.8rem;
+      font-weight: 600;
+      cursor: pointer;
+      transition: all 0.15s ease;
+      box-shadow: var(--shadow-sm);
+    }
+
+    .theme-btn:hover {
+      border-color: var(--accent);
+      color: var(--text);
+    }
+
+    .theme-btn svg {
+      width: 14px;
+      height: 14px;
+    }
+
+    /* Main reading column */
+    .article-shell {
+      max-width: 820px;
+      margin: 0 auto;
+      padding: 2.75rem 1.5rem 5.5rem;
+    }
+
+    /* Article Header */
+    .post-header {
+      margin-bottom: 2.25rem;
+    }
+
+    .post-kicker {
+      display: inline-flex;
+      flex-wrap: wrap;
+      align-items: center;
+      gap: 0.5rem;
+      margin-bottom: 1rem;
+      font-family: var(--font-mono);
+      font-size: 0.75rem;
+      font-weight: 600;
+      letter-spacing: 0.04em;
+      text-transform: uppercase;
+      color: var(--accent);
+    }
+
+    .post-title {
+      margin: 0 0 1rem;
+      font-size: clamp(1.95rem, 4.1vw, 2.7rem);
+      font-weight: 800;
+      letter-spacing: -0.03em;
+      line-height: 1.15;
+      color: var(--text);
+    }
+
+    .post-subtitle {
+      margin: 0 0 1.4rem;
+      font-size: 1.14rem;
+      line-height: 1.6;
+      color: var(--text-secondary);
+    }
+
+    .meta-row {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      gap: 0.5rem 0.9rem;
+      padding-top: 1rem;
+      border-top: 1px solid var(--border);
+      font-size: 0.84rem;
+      color: var(--text-muted);
+    }
+
+    .meta-tag {
+      display: inline-flex;
+      align-items: center;
+      padding: 0.16rem 0.55rem;
+      border-radius: 999px;
+      background: var(--surface-alt);
+      border: 1px solid var(--border);
+      font-family: var(--font-mono);
+      font-size: 0.74rem;
+      color: var(--text-secondary);
+    }
+
+    /* KPI Strip */
+    .kpi-grid {
+      display: grid;
+      grid-template-columns: repeat(4, minmax(0, 1fr));
+      gap: 0.85rem;
+      margin: 2rem 0 2.75rem;
+    }
+
+    .kpi-card {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: var(--radius-md);
+      padding: 1rem 1.05rem;
+      box-shadow: var(--shadow-sm);
+      position: relative;
+      overflow: hidden;
+    }
+
+    .kpi-card::before {
+      content: "";
+      position: absolute;
+      top: 0;
+      left: 0;
+      right: 0;
+      height: 3px;
+      background: var(--accent);
+    }
+
+    .kpi-card.kpi-green::before { background: var(--green); }
+    .kpi-card.kpi-amber::before { background: var(--amber); }
+    .kpi-card.kpi-purple::before { background: var(--purple); }
+
+    .kpi-label {
+      font-family: var(--font-mono);
+      font-size: 0.7rem;
+      font-weight: 600;
+      text-transform: uppercase;
+      letter-spacing: 0.05em;
+      color: var(--text-muted);
+      margin-bottom: 0.35rem;
+    }
+
+    .kpi-value {
+      font-family: var(--font-mono);
+      font-size: 1.26rem;
+      font-weight: 700;
+      line-height: 1.2;
+      letter-spacing: -0.02em;
+      color: var(--text);
+      font-variant-numeric: tabular-nums;
+      white-space: nowrap;
+    }
+
+    .kpi-sub {
+      margin-top: 0.35rem;
+      font-size: 0.78rem;
+      line-height: 1.4;
+      color: var(--text-muted);
+    }
+
+    /* Typography & Section Headings */
+    .section-eyebrow {
+      margin-top: 3.4rem;
+      margin-bottom: 0.35rem;
+      font-family: var(--font-mono);
+      font-size: 0.74rem;
+      font-weight: 700;
+      letter-spacing: 0.08em;
+      text-transform: uppercase;
+      color: var(--accent);
+    }
+
+    h2 {
+      margin: 0 0 1rem;
+      font-size: 1.55rem;
+      font-weight: 760;
+      letter-spacing: -0.025em;
+      line-height: 1.25;
+      color: var(--text);
+      scroll-margin-top: 4.5rem;
+    }
+
+    h3 {
+      margin: 2rem 0 0.75rem;
+      font-size: 1.15rem;
+      font-weight: 700;
+      letter-spacing: -0.015em;
+      color: var(--text);
+    }
+
+    p {
+      margin: 0 0 1.15rem;
+      color: var(--text-secondary);
+    }
+
+    strong {
+      color: var(--text);
+      font-weight: 650;
+    }
+
+    ul, ol {
+      margin: 0 0 1.25rem;
+      padding-left: 1.35rem;
+      color: var(--text-secondary);
+    }
+
+    li {
+      margin-bottom: 0.45rem;
+    }
+
+    code {
+      font-family: var(--font-mono);
+      font-size: 0.86em;
+      background: var(--code-bg);
+      color: var(--code-text);
+      padding: 0.14em 0.4em;
+      border-radius: 5px;
+      border: 1px solid var(--border);
+    }
+
+    /* Inline badges */
+    .badge {
+      display: inline-flex;
+      align-items: center;
+      gap: 0.3rem;
+      padding: 0.14rem 0.52rem;
+      border-radius: 999px;
+      font-family: var(--font-mono);
+      font-size: 0.73rem;
+      font-weight: 600;
+      white-space: nowrap;
+      font-variant-numeric: tabular-nums;
+    }
+
+    .badge-green {
+      background: var(--green-soft);
+      color: var(--green);
+      border: 1px solid var(--green-border);
+    }
+
+    .badge-red {
+      background: var(--red-soft);
+      color: var(--red);
+      border: 1px solid var(--red-border);
+    }
+
+    .badge-amber {
+      background: var(--amber-soft);
+      color: var(--amber);
+      border: 1px solid var(--amber-border);
+    }
+
+    .badge-blue {
+      background: var(--accent-soft);
+      color: var(--accent);
+      border: 1px solid var(--accent-border);
+    }
+
+    /* Tables */
+    .table-card {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: var(--radius-md);
+      box-shadow: var(--shadow-sm);
+      margin: 1.35rem 0 1.75rem;
+      overflow: hidden;
+    }
+
+    .table-wrap {
+      overflow-x: auto;
+      -webkit-overflow-scrolling: touch;
+    }
+
+    table {
+      width: 100%;
+      border-collapse: collapse;
+      font-size: 0.88rem;
+      font-variant-numeric: tabular-nums;
+    }
+
+    thead th {
+      background: var(--surface-alt);
+      color: var(--text-muted);
+      font-family: var(--font-mono);
+      font-size: 0.72rem;
+      font-weight: 700;
+      text-transform: uppercase;
+      letter-spacing: 0.04em;
+      text-align: left;
+      padding: 0.75rem 0.95rem;
+      border-bottom: 1px solid var(--border);
+      white-space: nowrap;
+    }
+
+    tbody td {
+      padding: 0.75rem 0.95rem;
+      border-bottom: 1px solid var(--border);
+      color: var(--text-secondary);
+      vertical-align: top;
+    }
+
+    tbody tr:last-child td {
+      border-bottom: none;
+    }
+
+    tbody tr:hover {
+      background: var(--surface-alt);
+    }
+
+    .summary-table th,
+    .summary-table td {
+      padding: 0.58rem 0.52rem;
+      font-size: 0.8rem;
+    }
+
+    .summary-table thead th {
+      white-space: normal;
+      line-height: 1.3;
+    }
+
+    .summary-table th:first-child,
+    .summary-table td:first-child {
+      white-space: nowrap;
+    }
+
+    .cell-note {
+      margin-top: 0.28rem;
+      font-size: 0.77rem;
+      line-height: 1.4;
+      color: var(--text-muted);
+    }
+
+    .num {
+      text-align: right;
+      font-family: var(--font-mono);
+      white-space: nowrap;
+    }
+
+    th.num {
+      text-align: right;
+    }
+
+    .center {
+      text-align: center;
+    }
+
+    th.center {
+      text-align: center;
+    }
+
+    /* Cards & Grids */
+    .two-col {
+      display: grid;
+      grid-template-columns: repeat(2, minmax(0, 1fr));
+      gap: 1rem;
+      margin: 1.25rem 0 1.75rem;
+    }
+
+    .card {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: var(--radius-md);
+      padding: 1.15rem 1.25rem;
+      box-shadow: var(--shadow-sm);
+    }
+
+    .card-title {
+      display: flex;
+      align-items: flex-start;
+      justify-content: space-between;
+      gap: 0.5rem;
+      margin: 0 0 0.65rem;
+      font-size: 0.96rem;
+      font-weight: 700;
+      color: var(--text);
+    }
+
+    .card p:last-child,
+    .card ul:last-child {
+      margin-bottom: 0;
+    }
+
+    .stat-list {
+      list-style: none;
+      padding: 0;
+      margin: 0;
+      display: flex;
+      flex-direction: column;
+      gap: 0.45rem;
+      font-size: 0.84rem;
+    }
+
+    .stat-list li {
+      margin: 0;
+      display: flex;
+      justify-content: space-between;
+      align-items: baseline;
+      gap: 0.65rem;
+      padding-bottom: 0.4rem;
+      border-bottom: 1px dashed var(--border);
+    }
+
+    .stat-list li:last-child {
+      border-bottom: none;
+      padding-bottom: 0;
+    }
+
+    .stat-key {
+      color: var(--text-muted);
+    }
+
+    .stat-val {
+      font-family: var(--font-mono);
+      font-weight: 600;
+      color: var(--text);
+      text-align: right;
+      white-space: nowrap;
+    }
+
+    /* Callout Boxes */
+    .callout {
+      border-radius: var(--radius-md);
+      padding: 1.1rem 1.25rem;
+      margin: 1.5rem 0 1.85rem;
+      border: 1px solid var(--border);
+      border-left-width: 4px;
+      background: var(--surface);
+      box-shadow: var(--shadow-sm);
+    }
+
+    .callout-blue {
+      border-left-color: var(--accent);
+      background: linear-gradient(90deg, var(--accent-soft), transparent 45%), var(--surface);
+    }
+
+    .callout-green {
+      border-left-color: var(--green);
+      background: linear-gradient(90deg, var(--green-soft), transparent 45%), var(--surface);
+    }
+
+    .callout-amber {
+      border-left-color: var(--amber);
+      background: linear-gradient(90deg, var(--amber-soft), transparent 45%), var(--surface);
+    }
+
+    .callout-purple {
+      border-left-color: var(--purple);
+      background: linear-gradient(90deg, var(--purple-soft), transparent 45%), var(--surface);
+    }
+
+    .callout-header {
+      display: flex;
+      align-items: center;
+      gap: 0.5rem;
+      font-family: var(--font-mono);
+      font-size: 0.78rem;
+      font-weight: 700;
+      text-transform: uppercase;
+      letter-spacing: 0.05em;
+      margin-bottom: 0.5rem;
+      color: var(--text);
+    }
+
+    .callout-blue .callout-header { color: var(--accent); }
+    .callout-green .callout-header { color: var(--green); }
+    .callout-amber .callout-header { color: var(--amber); }
+    .callout-purple .callout-header { color: var(--purple); }
+
+    .callout p:last-child {
+      margin-bottom: 0;
+    }
+
+    /* Diagram Container */
+    .diagram-card {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: var(--radius-lg);
+      padding: 1.25rem;
+      margin: 1.5rem 0 2rem;
+      box-shadow: var(--shadow-sm);
+    }
+
+    .diagram-title {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 0.75rem;
+      margin-bottom: 0.9rem;
+      font-family: var(--font-mono);
+      font-size: 0.78rem;
+      font-weight: 700;
+      text-transform: uppercase;
+      letter-spacing: 0.05em;
+      color: var(--text-muted);
+    }
+
+    .diagram-card svg {
+      width: 100%;
+      height: auto;
+      display: block;
+    }
+
+    .diagram-caption {
+      margin-top: 0.85rem;
+      font-size: 0.84rem;
+      color: var(--text-muted);
+      line-height: 1.5;
+    }
+
+    /* Visual Data Bars (Test 3 & Test 4) */
+    .sweep-row {
+      display: grid;
+      grid-template-columns: 88px 1fr 1fr;
+      gap: 0.85rem;
+      align-items: center;
+      padding: 0.65rem 0;
+      border-bottom: 1px solid var(--border);
+    }
+
+    .sweep-row:last-child {
+      border-bottom: none;
+      padding-bottom: 0;
+    }
+
+    .sweep-client {
+      font-family: var(--font-mono);
+      font-size: 0.84rem;
+      font-weight: 700;
+      color: var(--text);
+    }
+
+    .bar-track {
+      height: 10px;
+      background: var(--surface-alt);
+      border-radius: 999px;
+      overflow: hidden;
+      border: 1px solid var(--border);
+      margin-top: 0.28rem;
+    }
+
+    .bar-fill-tps {
+      height: 100%;
+      border-radius: 999px;
+      background: linear-gradient(90deg, var(--accent), #3b82f6);
+    }
+
+    .bar-fill-lat {
+      height: 100%;
+      border-radius: 999px;
+      background: linear-gradient(90deg, var(--amber), var(--red));
+    }
+
+    .bar-meta {
+      display: flex;
+      justify-content: space-between;
+      font-family: var(--font-mono);
+      font-size: 0.78rem;
+      color: var(--text-secondary);
+      font-variant-numeric: tabular-nums;
+    }
+
+    /* RTO comparison bars */
+    .rto-group {
+      margin-bottom: 1.1rem;
+    }
+    .rto-group:last-child {
+      margin-bottom: 0;
+    }
+    .rto-label-row {
+      display: flex;
+      justify-content: space-between;
+      align-items: baseline;
+      gap: 0.75rem;
+      margin-bottom: 0.35rem;
+      font-size: 0.86rem;
+    }
+    .rto-track {
+      height: 22px;
+      border-radius: var(--radius-sm);
+      background: var(--surface-alt);
+      border: 1px solid var(--border);
+      position: relative;
+      overflow: hidden;
+      display: flex;
+      align-items: center;
+    }
+    .rto-promo {
+      height: 100%;
+      display: flex;
+      align-items: center;
+      padding: 0 0.45rem;
+      font-family: var(--font-mono);
+      font-size: 0.72rem;
+      font-weight: 700;
+      color: #ffffff;
+      white-space: nowrap;
+    }
+    .rto-rejoin {
+      height: 100%;
+      display: flex;
+      align-items: center;
+      padding-left: 0.45rem;
+      font-family: var(--font-mono);
+      font-size: 0.72rem;
+      font-weight: 600;
+      color: var(--text-secondary);
+      white-space: nowrap;
+    }
+
+    /* Config / Tuning Strip */
+    .config-grid {
+      display: grid;
+      grid-template-columns: repeat(3, minmax(0, 1fr));
+      gap: 0.9rem;
+      margin: 1.25rem 0 1.75rem;
+    }
+
+    .config-card {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: var(--radius-md);
+      padding: 1rem 1.05rem;
+      box-shadow: var(--shadow-sm);
+    }
+
+    .config-file {
+      font-family: var(--font-mono);
+      font-size: 0.75rem;
+      font-weight: 700;
+      color: var(--accent);
+      margin-bottom: 0.5rem;
+      display: inline-block;
+    }
+
+    .config-card h4 {
+      margin: 0 0 0.55rem;
+      font-size: 0.96rem;
+      color: var(--text);
+    }
+
+    .kv-mini {
+      list-style: none;
+      padding: 0;
+      margin: 0;
+      font-family: var(--font-mono);
+      font-size: 0.76rem;
+      line-height: 1.65;
+      color: var(--text-secondary);
+    }
+
+    /* Screenshot Figure Cards */
+    .figure-stack {
+      display: flex;
+      flex-direction: column;
+      gap: 1.75rem;
+      margin: 1.75rem 0 2.25rem;
+    }
+
+    .figure-card {
+      margin: 0;
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: var(--radius-lg);
+      overflow: hidden;
+      box-shadow: var(--shadow-md);
+    }
+
+    .figure-card.figure-before {
+      border-color: var(--red-border);
+    }
+
+    .figure-card.figure-after {
+      border-color: var(--green-border);
+    }
+
+    .figure-bar {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 0.75rem;
+      padding: 0.72rem 1.1rem;
+      background: var(--surface-alt);
+      border-bottom: 1px solid var(--border);
+      font-family: var(--font-mono);
+      font-size: 0.78rem;
+      font-weight: 700;
+    }
+
+    .figure-status {
+      display: inline-flex;
+      align-items: center;
+      gap: 0.5rem;
+      color: var(--text);
+    }
+
+    .dot-red {
+      width: 9px;
+      height: 9px;
+      border-radius: 50%;
+      background: var(--red);
+      box-shadow: 0 0 0 3px var(--red-soft);
+    }
+
+    .dot-green {
+      width: 9px;
+      height: 9px;
+      border-radius: 50%;
+      background: var(--green);
+      box-shadow: 0 0 0 3px var(--green-soft);
+    }
+
+    .zoom-hint {
+      border: 1px solid var(--border-strong);
+      background: var(--surface);
+      color: var(--text-muted);
+      border-radius: 999px;
+      padding: 0.2rem 0.6rem;
+      font-family: var(--font-mono);
+      font-size: 0.71rem;
+      cursor: pointer;
+      transition: all 0.15s ease;
+    }
+
+    .zoom-hint:hover {
+      color: var(--text);
+      border-color: var(--accent);
+    }
+
+    .figure-img-wrap {
+      background: #0b0d12;
+      cursor: zoom-in;
+      overflow: hidden;
+    }
+
+    .figure-img-wrap img {
+      display: block;
+      width: 100%;
+      height: auto;
+      transition: transform 0.25s ease;
+    }
+
+    .figure-img-wrap:hover img {
+      transform: scale(1.008);
+    }
+
+    figcaption {
+      padding: 0.95rem 1.15rem;
+      font-size: 0.88rem;
+      line-height: 1.58;
+      color: var(--text-secondary);
+      border-top: 1px solid var(--border);
+    }
+
+    /* Details / Script Manifest Inventory */
+    details.lab-inventory {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: var(--radius-md);
+      padding: 0.85rem 1.1rem;
+      margin: 1.25rem 0 1.75rem;
+      box-shadow: var(--shadow-sm);
+    }
+
+    details.lab-inventory summary {
+      cursor: pointer;
+      font-family: var(--font-mono);
+      font-size: 0.83rem;
+      font-weight: 700;
+      color: var(--text);
+      list-style: none;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+    }
+
+    details.lab-inventory summary::-webkit-details-marker {
+      display: none;
+    }
+
+    details.lab-inventory summary::after {
+      content: "Expand +";
+      font-size: 0.74rem;
+      color: var(--accent);
+    }
+
+    details.lab-inventory[open] summary::after {
+      content: "Collapse −";
+    }
+
+    .script-list {
+      margin: 0.9rem 0 0;
+      padding: 0.85rem 0 0;
+      border-top: 1px solid var(--border);
+      list-style: none;
+      display: grid;
+      gap: 0.45rem;
+      font-size: 0.87rem;
+    }
+
+    .script-list li {
+      margin: 0;
+      color: var(--text-secondary);
+    }
+
+    /* Checklist Grid */
+    .checklist-grid {
+      display: grid;
+      grid-template-columns: repeat(2, minmax(0, 1fr));
+      gap: 1rem;
+      margin: 1.4rem 0 2rem;
+    }
+
+    .check-card {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: var(--radius-md);
+      padding: 1.1rem 1.2rem;
+      box-shadow: var(--shadow-sm);
+    }
+
+    .check-num {
+      display: inline-block;
+      font-family: var(--font-mono);
+      font-size: 0.72rem;
+      font-weight: 700;
+      color: var(--accent);
+      background: var(--accent-soft);
+      border: 1px solid var(--accent-border);
+      border-radius: 6px;
+      padding: 0.12rem 0.45rem;
+      margin-bottom: 0.55rem;
+    }
+
+    .check-card h3 {
+      margin: 0 0 0.45rem;
+      font-size: 1rem;
+    }
+
+    .check-card p {
+      margin: 0;
+      font-size: 0.9rem;
+      line-height: 1.55;
+    }
+
+    /* Footer */
+    .post-footer {
+      margin-top: 3.5rem;
+      padding-top: 1.5rem;
+      border-top: 1px solid var(--border);
+      display: flex;
+      flex-wrap: wrap;
+      justify-content: space-between;
+      gap: 0.75rem;
+      font-size: 0.84rem;
+      color: var(--text-muted);
+    }
+
+    /* Lightbox */
+    .lightbox {
+      position: fixed;
+      inset: 0;
+      background: rgba(2, 6, 23, 0.88);
+      backdrop-filter: blur(4px);
+      display: none;
+      align-items: center;
+      justify-content: center;
+      padding: 1.5rem;
+      z-index: 200;
+    }
+
+    .lightbox.open {
+      display: flex;
+    }
+
+    .lightbox-inner {
+      max-width: min(1240px, 96vw);
+      max-height: 92vh;
+      display: flex;
+      flex-direction: column;
+      gap: 0.65rem;
+    }
+
+    .lightbox-top {
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      color: #e2e8f0;
+      font-family: var(--font-mono);
+      font-size: 0.82rem;
+    }
+
+    .lightbox-close {
+      background: rgba(255, 255, 255, 0.12);
+      color: #ffffff;
+      border: 1px solid rgba(255, 255, 255, 0.25);
+      border-radius: 999px;
+      padding: 0.3rem 0.75rem;
+      font-family: var(--font-mono);
+      font-size: 0.76rem;
+      cursor: pointer;
+    }
+
+    .lightbox-close:hover {
+      background: rgba(255, 255, 255, 0.22);
+    }
+
+    .lightbox-inner img {
+      max-width: 100%;
+      max-height: 82vh;
+      border-radius: var(--radius-md);
+      border: 1px solid rgba(255, 255, 255, 0.18);
+      object-fit: contain;
+      background: #0b0d12;
+    }
+
+    /* Responsive adjustments */
+    @media (max-width: 760px) {
+      .kpi-grid {
+        grid-template-columns: repeat(2, minmax(0, 1fr));
+      }
+      .two-col,
+      .config-grid,
+      .checklist-grid {
+        grid-template-columns: 1fr;
+      }
+      .nav-links {
+        display: none;
+      }
+      .sweep-row {
+        grid-template-columns: 1fr;
+        gap: 0.45rem;
+      }
+    }
+
+    @media (max-width: 480px) {
+      .kpi-grid {
+        grid-template-columns: 1fr;
+      }
+      .article-shell {
+        padding: 2rem 1rem 4rem;
+      }
+    }
+
+    @media print {
+      .topbar, .progress-bar, .zoom-hint, .lightbox {
+        display: none !important;
+      }
+      body {
+        background: #ffffff;
+        color: #000000;
+      }
+      .article-shell {
+        max-width: 100%;
+        padding: 0;
+      }
+    }
+  </style>
+</head>
+<body>
+  <div class="progress-bar" id="progressBar" aria-hidden="true"></div>
+
+  <header class="topbar">
+    <div class="topbar-inner">
+      <a class="brand" href="#top">
+        <span class="brand-dot" aria-hidden="true"></span>
+        <span>CNPG HA LAB · PG 17</span>
+      </a>
+      <nav class="nav-links" aria-label="Section navigation">
+        <a href="#summary">Summary</a>
+        <a href="#failover">Failover</a>
+        <a href="#throughput">Limits</a>
+        <a href="#quorum">Quorum</a>
+        <a href="#pgbouncer">PgBouncer</a>
+        <a href="#takeaways">Takeaways</a>
+      </nav>
+      <button class="theme-btn" id="themeToggle" type="button" aria-label="Toggle color theme">
+        <svg id="themeIcon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <path d="M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z"></path>
+        </svg>
+        <span id="themeLabel">Dark</span>
+      </button>
+    </div>
+  </header>
+
+  <main class="article-shell" id="top">
+    <!-- Post Header -->
+    <header class="post-header">
+      <div class="post-kicker">
+        <span>Engineering Lab Report</span>
+        <span>·</span>
+        <span>Kubernetes High Availability</span>
+      </div>
+      <h1 class="post-title">Zero-Data-Loss PostgreSQL on Kubernetes: Stress-Testing CloudNativePG Switchover, Quorum &amp; PgBouncer Limits</h1>
+      <p class="post-subtitle">
+        We pushed a 3-node synchronous CloudNativePG v1.31.0 cluster running PostgreSQL 17 through planned switchovers, SIGKILL pod crashes, heavy WAL storms, and quorum loss—then fixed the connection ceiling with PgBouncer and PostgreSQL tuning.
+      </p>
+      <div class="meta-row">
+        <span><strong>Date:</strong> 2026-12-11</span>
+        <span>·</span>
+        <span><strong>Cluster:</strong> <code>pg-lab</code> (3 instances)</span>
+        <span class="meta-tag">CloudNativePG v1.31.0</span>
+        <span class="meta-tag">PostgreSQL 17</span>
+        <span class="meta-tag">Sync Quorum: any 1</span>
+        <span class="meta-tag">Kind v0.33.0 / K8s v1.37.0</span>
+      </div>
+    </header>
+
+    <!-- KPI Highlight Strip -->
+    <section class="kpi-grid" aria-label="Key lab results">
+      <div class="kpi-card kpi-green">
+        <div class="kpi-label">Data Integrity (RPO)</div>
+        <div class="kpi-value">0 Lost</div>
+        <div class="kpi-sub">0 missing ACKed writes &amp; 0 checksum errors across all 5 tests</div>
+      </div>
+      <div class="kpi-card">
+        <div class="kpi-label">Fastest Hard Failover</div>
+        <div class="kpi-value">2.17s</div>
+        <div class="kpi-sub">Scales to 17.62s under a 14.69 MB WAL storm; planned: 3.13s–3.15s</div>
+      </div>
+      <div class="kpi-card kpi-amber">
+        <div class="kpi-label">Sync Write Ceiling</div>
+        <div class="kpi-value">~1,115 TPS</div>
+        <div class="kpi-sub">Latency rises 7.91 ms → 57.38 ms across 8–64 direct clients</div>
+      </div>
+      <div class="kpi-card kpi-purple">
+        <div class="kpi-label">PgBouncer Scale</div>
+        <div class="kpi-value">200 Clients</div>
+        <div class="kpi-sub">0.000% failed txns; PG backends cut 3.1× (81 RED → 26 GREEN)</div>
+      </div>
+    </section>
+
+    <p>
+      Running PostgreSQL on Kubernetes is easy to demo on an idle cluster and far harder to trust under concurrent write pressure. When a primary pod gets killed mid-transaction or two standbys drop off the network, what actually happens to in-flight commits, recovery time objective (RTO), and tail latency?
+    </p>
+    <p>
+      To measure those boundaries empirically rather than guessing, we built a reproducible 3-node <code>kind</code> cluster and ran five targeted failure and load experiments against <strong>CloudNativePG v1.31.0</strong> and <strong>PostgreSQL 17</strong> configured with synchronous quorum replication (<code>any 1</code>), followed by a live before-and-after benchmark introducing a CNPG <code>Pooler</code> (PgBouncer) and tuned PostgreSQL settings observed in Prometheus and Grafana.
+    </p>
+
+    <!-- Summary Table -->
+    <section id="summary">
+      <div class="section-eyebrow">Overview · All 5 Experiments</div>
+      <h2>Master Test Results Summary</h2>
+      <p>
+        Every test validated checksummed writes or TPC-B transactions directly on the promoted primary and replicas. Across planned switchovers, ungraceful <code>--force --grace-period=0</code> pod kills, a 40-client WAL storm, and double standby loss, <strong>zero ACKed writes were lost</strong>.
+      </p>
+
+      <div class="table-card">
+        <div class="table-wrap">
+          <table class="summary-table">
+            <thead>
+              <tr>
+                <th>Test</th>
+                <th>Scenario</th>
+                <th>Write Volume</th>
+                <th>Promotion / RTO</th>
+                <th>Missing ACKed</th>
+                <th>Checksums</th>
+                <th>3/3 Recovery</th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr>
+                <td><strong>Test 1</strong></td>
+                <td>Planned Switchover<div class="cell-note"><code>status.targetPrimary</code></div></td>
+                <td>1 writer<div class="cell-note">~6 TPS</div></td>
+                <td><strong>3.13s – 3.15s</strong></td>
+                <td><span class="badge badge-green">0 missing</span><div class="cell-note"><code>28/28</code>, <code>29/29</code></div></td>
+                <td>N/A</td>
+                <td>Immediate</td>
+              </tr>
+              <tr>
+                <td><strong>Test 2</strong></td>
+                <td>Hard Failover<div class="cell-note"><code>--force --grace-period=0</code></div></td>
+                <td>8 writers (~145 TPS)<div class="cell-note"><code>1,088</code> ACKed</div></td>
+                <td><strong>2.17s</strong><div class="cell-note">gap <code>2.75s</code></div></td>
+                <td><span class="badge badge-green">0 missing</span><div class="cell-note"><code>1,089</code> stored (1 in-flight)</div></td>
+                <td><span class="badge badge-green">0 errors</span></td>
+                <td><strong>12.44s</strong></td>
+              </tr>
+              <tr>
+                <td><strong>Test 3</strong></td>
+                <td><code>pgbench</code> Throughput Ceiling<div class="cell-note">TPC-B, Sync</div></td>
+                <td>8 / 16 / 32 / 64c<div class="cell-note">10s each</div></td>
+                <td>N/A<div class="cell-note">steady state</div></td>
+                <td><span class="badge badge-green">0 failed</span></td>
+                <td>N/A</td>
+                <td><code>0 B</code> lag</td>
+              </tr>
+              <tr>
+                <td><strong>Test 4</strong></td>
+                <td>Heavy WAL Storm + Hard Failover</td>
+                <td><code>pgbench</code> 24c + 16× 4KB<div class="cell-note"><code>14.69 MB</code> WAL · <code>1,317</code> rows</div></td>
+                <td><strong>17.62s</strong><div class="cell-note">gap <code>16.36s</code></div></td>
+                <td><span class="badge badge-green">0 missing</span><div class="cell-note"><code>1,317/1,317</code></div></td>
+                <td><span class="badge badge-green">0 errors</span></td>
+                <td><strong>28.97s</strong></td>
+              </tr>
+              <tr>
+                <td><strong>Test 5</strong></td>
+                <td>Quorum Boundary<div class="cell-note">1 vs 2 standbys killed</div></td>
+                <td>Sync <code>INSERT</code><div class="cell-note">during standby loss</div></td>
+                <td><strong>0s</strong> (1 lost)<div class="cell-note"><strong>2.17s</strong> stall (2 lost)</div></td>
+                <td><span class="badge badge-green">0 missing</span></td>
+                <td>N/A</td>
+                <td><strong>~15s</strong><div class="cell-note"><code>0 B</code> lag</div></td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+      </div>
+    </section>
+
+    <!-- Section 1: Architecture & Lab Setup -->
+    <section id="architecture">
+      <div class="section-eyebrow">Section 01 · Environment &amp; Topology</div>
+      <h2>The 3-Node Lab Rig &amp; Synchronous Quorum Setup</h2>
+      <p>
+        All workloads ran inside a local 3-node <code>kind</code> cluster (<code>cnpg-lab</code>) hosted from <code>/home/toan/Work/platform-engineering/cnpg-switchover-lab</code>. The PostgreSQL cluster <code>pg-lab</code> consists of three instances (<code>pg-lab-1</code>, <code>pg-lab-2</code>, and <code>pg-lab-3</code>) using PostgreSQL 17 with synchronous quorum replication configured as <code>any 1</code>—meaning every write transaction requires WAL confirmation from the primary's local disk plus at least one of the two standbys before returning <code>COMMIT</code>.
+      </p>
+
+      <div class="diagram-card">
+        <div class="diagram-title">
+          <span>Architecture · cnpg-lab (Kind v0.33.0 · K8s v1.37.0)</span>
+          <span>Sync Quorum: any 1</span>
+        </div>
+        <svg viewBox="0 0 760 295" role="img" aria-label="CloudNativePG 3-node cluster topology diagram showing pg-lab-1, pg-lab-2, pg-lab-3, synchronous quorum any 1, direct vs PgBouncer paths, and Prometheus/Grafana monitoring">
+          <defs>
+            <marker id="arrowBlue" markerWidth="8" markerHeight="8" refX="6" refY="4" orient="auto">
+              <path d="M0,1 L7,4 L0,7 Z" fill="var(--accent)" />
+            </marker>
+            <marker id="arrowGreen" markerWidth="8" markerHeight="8" refX="6" refY="4" orient="auto">
+              <path d="M0,1 L7,4 L0,7 Z" fill="var(--green)" />
+            </marker>
+            <marker id="arrowMuted" markerWidth="8" markerHeight="8" refX="6" refY="4" orient="auto">
+              <path d="M0,1 L7,4 L0,7 Z" fill="var(--text-muted)" />
+            </marker>
+          </defs>
+
+          <!-- Outer cluster frame -->
+          <rect x="8" y="8" width="744" height="279" rx="12" fill="var(--surface-alt)" stroke="var(--border-strong)" stroke-width="1.2" />
+          <text x="24" y="30" fill="var(--text-muted)" font-family="var(--font-mono)" font-size="11" font-weight="700">KIND CLUSTER: cnpg-lab (1 control-plane + 2 workers · local-path 1Gi PVCs)</text>
+
+          <!-- Clients / Load Generators -->
+          <rect x="24" y="54" width="150" height="84" rx="8" fill="var(--surface)" stroke="var(--border-strong)" stroke-width="1.2" />
+          <text x="36" y="76" fill="var(--text)" font-family="var(--font-sans)" font-size="12" font-weight="700">Write Clients</text>
+          <text x="36" y="95" fill="var(--text-muted)" font-family="var(--font-mono)" font-size="10">pgbench (8..64c, 200c)</text>
+          <text x="36" y="110" fill="var(--text-muted)" font-family="var(--font-mono)" font-size="10">Checksum writers</text>
+          <text x="36" y="125" fill="var(--text-muted)" font-family="var(--font-mono)" font-size="10">4KB WAL storm</text>
+
+          <!-- Before vs After Routing -->
+          <rect x="210" y="48" width="158" height="44" rx="7" fill="var(--surface)" stroke="var(--red-border)" stroke-width="1.2" stroke-dasharray="4 3" />
+          <text x="222" y="67" fill="var(--red)" font-family="var(--font-mono)" font-size="10" font-weight="700">BEFORE: pg-lab-rw</text>
+          <text x="222" y="82" fill="var(--text-muted)" font-family="var(--font-mono)" font-size="10">Direct (crashed @ 80c)</text>
+
+          <rect x="210" y="102" width="158" height="52" rx="7" fill="var(--surface)" stroke="var(--green-border)" stroke-width="1.5" />
+          <text x="222" y="121" fill="var(--green)" font-family="var(--font-mono)" font-size="10" font-weight="700">AFTER: pg-lab-pooler-rw</text>
+          <text x="222" y="136" fill="var(--text-secondary)" font-family="var(--font-mono)" font-size="10">PgBouncer transaction</text>
+          <text x="222" y="148" fill="var(--text-muted)" font-family="var(--font-mono)" font-size="9.5">pool_size=25 · max=500</text>
+
+          <!-- Arrows from Clients to Services -->
+          <path d="M174,82 L206,70" stroke="var(--text-muted)" stroke-width="1.5" stroke-dasharray="3 3" marker-end="url(#arrowMuted)" />
+          <path d="M174,108 L206,126" stroke="var(--green)" stroke-width="1.8" marker-end="url(#arrowGreen)" />
+
+          <!-- Arrows to Primary -->
+          <path d="M368,70 L414,88" stroke="var(--text-muted)" stroke-width="1.5" stroke-dasharray="3 3" marker-end="url(#arrowMuted)" />
+          <path d="M368,128 L414,108" stroke="var(--green)" stroke-width="1.8" marker-end="url(#arrowGreen)" />
+
+          <!-- PG Cluster Box -->
+          <rect x="418" y="46" width="318" height="162" rx="10" fill="var(--surface)" stroke="var(--accent-border)" stroke-width="1.4" />
+          <text x="432" y="66" fill="var(--accent)" font-family="var(--font-mono)" font-size="10.5" font-weight="700">pg-lab · postgres:17-bookworm · sync: any 1</text>
+
+          <!-- Primary Pod -->
+          <rect x="432" y="78" width="128" height="114" rx="8" fill="var(--accent-soft)" stroke="var(--accent)" stroke-width="1.4" />
+          <text x="444" y="98" fill="var(--text)" font-family="var(--font-mono)" font-size="11.5" font-weight="700">pg-lab-1</text>
+          <text x="444" y="114" fill="var(--accent)" font-family="var(--font-mono)" font-size="10" font-weight="700">PRIMARY (RW)</text>
+          <text x="444" y="134" fill="var(--text-secondary)" font-family="var(--font-mono)" font-size="9.5">Tuned: 512MB shbuf</text>
+          <text x="444" y="148" fill="var(--text-secondary)" font-family="var(--font-mono)" font-size="9.5">2GB max_wal_size</text>
+          <text x="444" y="162" fill="var(--text-secondary)" font-family="var(--font-mono)" font-size="9.5">max_conns: 200</text>
+          <text x="444" y="178" fill="var(--text-muted)" font-family="var(--font-mono)" font-size="9.5">Metrics :9187</text>
+
+          <!-- Standby 2 -->
+          <rect x="596" y="78" width="126" height="52" rx="7" fill="var(--surface-alt)" stroke="var(--green-border)" stroke-width="1.2" />
+          <text x="608" y="97" fill="var(--text)" font-family="var(--font-mono)" font-size="11" font-weight="700">pg-lab-2</text>
+          <text x="608" y="112" fill="var(--green)" font-family="var(--font-mono)" font-size="9.5" font-weight="600">SYNC STANDBY · 0 B lag</text>
+          <text x="608" y="124" fill="var(--text-muted)" font-family="var(--font-mono)" font-size="9">WAL stream + flush ACK</text>
+
+          <!-- Standby 3 -->
+          <rect x="596" y="140" width="126" height="52" rx="7" fill="var(--surface-alt)" stroke="var(--green-border)" stroke-width="1.2" />
+          <text x="608" y="159" fill="var(--text)" font-family="var(--font-mono)" font-size="11" font-weight="700">pg-lab-3</text>
+          <text x="608" y="174" fill="var(--green)" font-family="var(--font-mono)" font-size="9.5" font-weight="600">SYNC STANDBY · 0 B lag</text>
+          <text x="608" y="186" fill="var(--text-muted)" font-family="var(--font-mono)" font-size="9">WAL stream + flush ACK</text>
+
+          <!-- Replication Arrows -->
+          <path d="M560,115 L592,104" stroke="var(--accent)" stroke-width="1.6" marker-end="url(#arrowBlue)" />
+          <path d="M560,152 L592,165" stroke="var(--accent)" stroke-width="1.6" marker-end="url(#arrowBlue)" />
+
+          <!-- Bottom control plane + observability row -->
+          <rect x="24" y="220" width="344" height="52" rx="8" fill="var(--surface)" stroke="var(--border-strong)" stroke-width="1.2" />
+          <text x="36" y="241" fill="var(--text)" font-family="var(--font-mono)" font-size="10.5" font-weight="700">CloudNativePG v1.31.0</text>
+          <text x="36" y="257" fill="var(--text-muted)" font-family="var(--font-mono)" font-size="9.2">cnpg-controller-manager · switchover / pg_rewind</text>
+
+          <rect x="384" y="220" width="352" height="52" rx="8" fill="var(--surface)" stroke="var(--purple-border)" stroke-width="1.2" />
+          <text x="396" y="241" fill="var(--purple)" font-family="var(--font-mono)" font-size="10.5" font-weight="700">Prometheus v3.2.1 + Grafana 11.5.2</text>
+          <text x="396" y="257" fill="var(--text-muted)" font-family="var(--font-mono)" font-size="9.2">5s scrape: CNPG (:9187) &amp; Pooler (:9127) · HA dashboard</text>
+        </svg>
+        <div class="diagram-caption">
+          With <code>postgresql.synchronous.method: any</code> and <code>number: 1</code> across 3 instances, either standby (<code>pg-lab-2</code> or <code>pg-lab-3</code>) can satisfy synchronous commit quorum while the remaining standby continues streaming asynchronously/in parallel.
+        </div>
+      </div>
+
+      <div class="table-card">
+        <div class="table-wrap">
+          <table>
+            <thead>
+              <tr>
+                <th>Component</th>
+                <th>Version / Configuration</th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr>
+                <td><strong>Kind</strong></td>
+                <td><code>v0.33.0</code> — 3-node cluster <code>cnpg-lab</code> (<code>1</code> control-plane, <code>2</code> workers, Kubernetes <code>v1.37.0</code>)</td>
+              </tr>
+              <tr>
+                <td><strong>kubectl</strong></td>
+                <td><code>v1.37.3</code> (managed via <code>mise.toml</code> in lab directory)</td>
+              </tr>
+              <tr>
+                <td><strong>CloudNativePG</strong></td>
+                <td><code>v1.31.0</code> (<code>cnpg-system/cnpg-controller-manager</code>)</td>
+              </tr>
+              <tr>
+                <td><strong>PostgreSQL Cluster</strong></td>
+                <td><code>pg-lab</code> — <code>3</code> instances (<code>pg-lab-1</code>, <code>pg-lab-2</code>, <code>pg-lab-3</code>), <code>1Gi</code> storage each (<code>local-path</code>)</td>
+              </tr>
+              <tr>
+                <td><strong>PostgreSQL Image</strong></td>
+                <td><code>docker.io/library/postgres:17-bookworm</code> (<code>postgresUID: 999</code>, <code>postgresGID: 999</code>, pre-loaded into kind nodes)</td>
+              </tr>
+              <tr>
+                <td><strong>Replication Mode</strong></td>
+                <td>Synchronous quorum (<code>postgresql.synchronous.method: any</code>, <code>number: 1</code>)</td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+      </div>
+
+      <details class="lab-inventory">
+        <summary>Lab Scripts &amp; Kubernetes Manifests (7 core test artifacts + tuning/monitoring)</summary>
+        <ul class="script-list">
+          <li><code>kind-config.yaml</code> — 3-node kind cluster topology</li>
+          <li><code>pg-cluster.yaml</code> — 3-instance CNPG <code>Cluster</code> with synchronous replication (<code>any 1</code>) &amp; post-tuning parameters</li>
+          <li><code>run-switchover-test.sh</code> — Test 1: Planned switchover (single writer)</li>
+          <li><code>run-hard-failover-test.sh</code> — Test 2: 8-worker checksummed write storm + primary pod force-kill</li>
+          <li><code>run-pgbench-limit.sh</code> — Test 3: <code>pgbench</code> TPC-B concurrency &amp; latency ceiling sweep</li>
+          <li><code>run-heavy-wal-failover.sh</code> — Test 4: Heavy WAL storm (<code>pgbench</code> 24c + 16× 4KB writers) + primary force-kill</li>
+          <li><code>run-quorum-limit-test.sh</code> — Test 5: Quorum boundary test (<code>1</code> standby killed vs <code>2</code> standbys killed)</li>
+          <li><code>pooler-rw.yaml</code> &amp; <code>monitoring.yaml</code> — CNPG PgBouncer <code>Pooler</code> and Prometheus/Grafana stack</li>
+        </ul>
+      </details>
+    </section>
+
+    <!-- Section 2: Tests 1 & 2 (Planned Switchover vs Hard Failover) -->
+    <section id="failover">
+      <div class="section-eyebrow">Section 02 · Tests 1 &amp; 2</div>
+      <h2>Planned Switchover vs. SIGKILL Hard Failover</h2>
+      <p>
+        Controlled maintenance and sudden crashes behave very differently at the socket layer, so we tested both back-to-back while continuous clients tracked sequence numbers, acknowledgments, and payload checksums.
+      </p>
+
+      <div class="two-col">
+        <div class="card">
+          <div class="card-title">
+            <span>Test 1 · Planned Switchover</span>
+            <span class="badge badge-green">0 Lost Writes</span>
+          </div>
+          <p style="font-size: 0.9rem;">
+            Triggered graceful role transfers via <code>status.targetPrimary</code> while a single continuous writer ran at ~6 TPS across two back-to-back flips:
+          </p>
+          <ul class="stat-list">
+            <li><span class="stat-key">Run 1 (<code>pg-lab-1</code> → <code>pg-lab-2</code>)</span><span class="stat-val">3.13s</span></li>
+            <li><span class="stat-key">Rows on <code>pg-lab-2</code></span><span class="stat-val">29 (1..21, 31..38)</span></li>
+            <li><span class="stat-key">Run 1 window errors</span><span class="stat-val">9 err · 0 missing</span></li>
+            <li><span class="stat-key">Run 2 (<code>pg-lab-2</code> → <code>pg-lab-1</code>)</span><span class="stat-val">3.15s</span></li>
+            <li><span class="stat-key">Rows on <code>pg-lab-1</code></span><span class="stat-val">28/28 (1..22, 31..36)</span></li>
+            <li><span class="stat-key">Run 2 window errors</span><span class="stat-val">8 err · 0 missing</span></li>
+          </ul>
+        </div>
+
+        <div class="card">
+          <div class="card-title">
+            <span>Test 2 · Hard Failover (SIGKILL)</span>
+            <span class="badge badge-green">0 Checksum Errors</span>
+          </div>
+          <p style="font-size: 0.9rem;">
+            Ran 8 concurrent checksummed writers (~145 TPS) and force-killed primary <code>pg-lab-1</code> (<code>--force --grace-period=0</code>) after <code>728</code> ACKed writes:
+          </p>
+          <ul class="stat-list">
+            <li><span class="stat-key"><code>pg-lab-2</code> promotion</span><span class="stat-val">2.17s</span></li>
+            <li><span class="stat-key">Client write gap</span><span class="stat-val">2.75s</span></li>
+            <li><span class="stat-key">ACKed vs. persisted</span><span class="stat-val">1,088 / 1,089 rows</span></li>
+            <li><span class="stat-key">Old + new primary split</span><span class="stat-val">764 + 325 rows</span></li>
+            <li><span class="stat-key">Missing / Corrupt</span><span class="stat-val">0 / 0</span></li>
+            <li><span class="stat-key"><code>pg_rewind</code> rejoin</span><span class="stat-val">12.44s total</span></li>
+          </ul>
+        </div>
+      </div>
+
+      <p>
+        Notice that in Test 2, CNPG automatically recreated the killed pod (<code>pg-lab-1</code>), reconciled its WAL timeline using <code>pg_rewind</code>, and brought the cluster back to a healthy 3/3 state in just <strong>12.44s</strong>—while promoting <code>pg-lab-2</code> in <strong>2.17s</strong>. Yet the most revealing number in Test 2 wasn't the recovery speed; it was the <code>1</code>-row discrepancy between <code>1,088</code> client ACKs and <code>1,089</code> persisted rows.
+      </p>
+
+      <!-- Callout: In-Flight Commits -->
+      <div class="callout callout-amber">
+        <div class="callout-header">Distributed Systems Edge Case · The 1,088 vs. 1,089 In-Flight Commit</div>
+        <p>
+          Why did PostgreSQL persist <strong>1,089</strong> rows when the client only received <strong>1,088</strong> commit acknowledgments?
+          In distributed storage, <code>SIGKILL</code> can strike the primary <em>after</em> WAL is flushed locally and confirmed by the synchronous standby, and <em>after</em> PostgreSQL commits the transaction—but <em>before</em> the TCP <code>COMMIT</code> packet travels back across the socket to the client.
+        </p>
+        <p>
+          <strong>Production takeaway:</strong> From the client's perspective, an un-ACKed socket error is <em>ambiguous</em>—the write might have rolled back or committed. Application retry handlers on connection drops must be <strong>idempotent</strong> (for example, using <code>INSERT ... ON CONFLICT DO NOTHING</code> or explicit idempotency keys) so retrying an un-ACKed write never duplicates business operations.
+        </p>
+      </div>
+
+      <!-- In-Flight Commit SVG Diagram -->
+      <div class="diagram-card">
+        <div class="diagram-title">
+          <span>Causal Timeline · How Row #1,089 Committed Without a Client ACK</span>
+          <span>Test 2 Edge Case</span>
+        </div>
+        <svg viewBox="0 0 760 175" role="img" aria-label="Sequence diagram showing why row 1089 committed on the database even though SIGKILL severed the TCP socket before the client received the COMMIT response">
+          <defs>
+            <marker id="arrDark" markerWidth="7" markerHeight="7" refX="6" refY="3.5" orient="auto">
+              <path d="M0,1 L6,3.5 L0,6 Z" fill="var(--accent)" />
+            </marker>
+            <marker id="arrRed" markerWidth="7" markerHeight="7" refX="6" refY="3.5" orient="auto">
+              <path d="M0,1 L6,3.5 L0,6 Z" fill="var(--red)" />
+            </marker>
+          </defs>
+
+          <!-- Step 1 -->
+          <rect x="12" y="20" width="168" height="118" rx="8" fill="var(--surface-alt)" stroke="var(--border-strong)" stroke-width="1.2" />
+          <text x="24" y="42" fill="var(--accent)" font-family="var(--font-mono)" font-size="10" font-weight="700">1. CLIENT WRITE</text>
+          <text x="24" y="64" fill="var(--text)" font-family="var(--font-sans)" font-size="12" font-weight="700">Sends INSERT</text>
+          <text x="24" y="84" fill="var(--text-secondary)" font-family="var(--font-sans)" font-size="11">Row #1,089 enters</text>
+          <text x="24" y="100" fill="var(--text-secondary)" font-family="var(--font-sans)" font-size="11">primary pg-lab-1</text>
+          <text x="24" y="122" fill="var(--text-muted)" font-family="var(--font-mono)" font-size="10">Socket open</text>
+
+          <path d="M180,78 L198,78" stroke="var(--accent)" stroke-width="1.6" marker-end="url(#arrDark)" />
+
+          <!-- Step 2 -->
+          <rect x="202" y="20" width="172" height="118" rx="8" fill="var(--surface-alt)" stroke="var(--border-strong)" stroke-width="1.2" />
+          <text x="214" y="42" fill="var(--accent)" font-family="var(--font-mono)" font-size="10" font-weight="700">2. SYNC WAL FLUSH</text>
+          <text x="214" y="64" fill="var(--text)" font-family="var(--font-sans)" font-size="12" font-weight="700">any 1 Replicated</text>
+          <text x="214" y="84" fill="var(--text-secondary)" font-family="var(--font-sans)" font-size="11">pg-lab-1 flushes WAL</text>
+          <text x="214" y="100" fill="var(--text-secondary)" font-family="var(--font-sans)" font-size="11">&amp; pg-lab-2 flushes ACK</text>
+          <text x="214" y="122" fill="var(--green)" font-family="var(--font-mono)" font-size="10" font-weight="700">Durable on 2 nodes</text>
+
+          <path d="M374,78 L392,78" stroke="var(--accent)" stroke-width="1.6" marker-end="url(#arrDark)" />
+
+          <!-- Step 3 -->
+          <rect x="396" y="20" width="168" height="118" rx="8" fill="var(--green-soft)" stroke="var(--green-border)" stroke-width="1.3" />
+          <text x="408" y="42" fill="var(--green)" font-family="var(--font-mono)" font-size="10" font-weight="700">3. LOCAL COMMIT</text>
+          <text x="408" y="64" fill="var(--text)" font-family="var(--font-sans)" font-size="12" font-weight="700">Row Committed</text>
+          <text x="408" y="84" fill="var(--text-secondary)" font-family="var(--font-sans)" font-size="11">Transaction visible</text>
+          <text x="408" y="100" fill="var(--text-secondary)" font-family="var(--font-sans)" font-size="11">on promoted pg-lab-2</text>
+          <text x="408" y="122" fill="var(--green)" font-family="var(--font-mono)" font-size="10" font-weight="700">DB count = 1,089</text>
+
+          <path d="M564,78 L582,78" stroke="var(--red)" stroke-width="1.6" marker-end="url(#arrRed)" />
+
+          <!-- Step 4 -->
+          <rect x="586" y="20" width="162" height="118" rx="8" fill="var(--red-soft)" stroke="var(--red-border)" stroke-width="1.3" />
+          <text x="598" y="42" fill="var(--red)" font-family="var(--font-mono)" font-size="10" font-weight="700">4. SIGKILL WINDOW</text>
+          <text x="598" y="64" fill="var(--text)" font-family="var(--font-sans)" font-size="12" font-weight="700">Socket Severed</text>
+          <text x="598" y="84" fill="var(--text-secondary)" font-family="var(--font-sans)" font-size="11">Primary dies before</text>
+          <text x="598" y="100" fill="var(--text-secondary)" font-family="var(--font-sans)" font-size="11">TCP ACK reaches client</text>
+          <text x="598" y="122" fill="var(--red)" font-family="var(--font-mono)" font-size="10" font-weight="700">Client ACKs = 1,088</text>
+        </svg>
+      </div>
+    </section>
+
+    <!-- Section 3: Throughput Ceiling & Heavy WAL Storm (Tests 3 & 4) -->
+    <section id="throughput">
+      <div class="section-eyebrow">Section 03 · Tests 3 &amp; 4</div>
+      <h2>Synchronous Throughput Ceilings &amp; Why RTO Scales With WAL Load</h2>
+      <p>
+        Next, we pushed synchronous replication (<code>synchronous_commit = on</code>, <code>any 1</code>) with two stress tests: a write-heavy <code>pgbench</code> TPC-B concurrency sweep (Scale <code>10</code>, ~1,000,000 accounts, 10 seconds per tier) and a combined 40-client WAL storm terminated by a mid-storm primary kill.
+      </p>
+
+      <h3>Test 3: The Concurrency Sweet Spot vs. Latency Blowup</h3>
+      <p>
+        Under synchronous quorum replication, every write transaction must flush WAL to local disk <strong>and</strong> wait for a network round-trip plus WAL flush on at least one standby before returning <code>COMMIT</code>. Because of WAL sync serialization and row-lock contention on <code>pgbench_branches</code>, pushing client concurrency beyond <code>16–32</code> produces almost zero throughput gain—while average latency doubles at every step.
+      </p>
+
+      <div class="diagram-card">
+        <div class="diagram-title">
+          <span>Test 3 · pgbench TPC-B Sync Sweep (Scale 10 · 10s / Level)</span>
+          <span style="white-space: nowrap;">0 failed · 0 B lag</span>
+        </div>
+
+        <div class="sweep-row">
+          <div class="sweep-client">8 clients</div>
+          <div>
+            <div class="bar-meta"><span>TPS</span><strong>1,011.0</strong></div>
+            <div class="bar-track"><div class="bar-fill-tps" style="width: 90.6%;"></div></div>
+          </div>
+          <div>
+            <div class="bar-meta"><span>Avg Latency</span><strong>7.91 ms</strong></div>
+            <div class="bar-track"><div class="bar-fill-lat" style="width: 13.8%;"></div></div>
+          </div>
+        </div>
+
+        <div class="sweep-row">
+          <div class="sweep-client">16 clients</div>
+          <div>
+            <div class="bar-meta"><span>TPS</span><strong>1,022.8</strong></div>
+            <div class="bar-track"><div class="bar-fill-tps" style="width: 91.7%;"></div></div>
+          </div>
+          <div>
+            <div class="bar-meta"><span>Avg Latency</span><strong>15.64 ms</strong></div>
+            <div class="bar-track"><div class="bar-fill-lat" style="width: 27.3%;"></div></div>
+          </div>
+        </div>
+
+        <div class="sweep-row">
+          <div class="sweep-client">32 clients</div>
+          <div>
+            <div class="bar-meta"><span>TPS</span><strong>1,094.3</strong></div>
+            <div class="bar-track"><div class="bar-fill-tps" style="width: 98.1%;"></div></div>
+          </div>
+          <div>
+            <div class="bar-meta"><span>Avg Latency</span><strong>29.24 ms</strong></div>
+            <div class="bar-track"><div class="bar-fill-lat" style="width: 51.0%;"></div></div>
+          </div>
+        </div>
+
+        <div class="sweep-row">
+          <div class="sweep-client">64 clients</div>
+          <div>
+            <div class="bar-meta"><span>TPS</span><strong>1,115.3</strong></div>
+            <div class="bar-track"><div class="bar-fill-tps" style="width: 100%;"></div></div>
+          </div>
+          <div>
+            <div class="bar-meta"><span>Avg Latency</span><strong>57.38 ms</strong></div>
+            <div class="bar-track"><div class="bar-fill-lat" style="width: 100%;"></div></div>
+          </div>
+        </div>
+
+        <div class="diagram-caption">
+          Moving from <code>8</code> to <code>64</code> clients increased TPS by just <strong>10.3%</strong> (<code>1,011.0 → 1,115.3 TPS</code>), while average transaction latency jumped <strong>7.25×</strong> (<code>7.91 ms → 57.38 ms</code>).
+        </div>
+      </div>
+
+      <div class="table-card">
+        <div class="table-wrap">
+          <table>
+            <thead>
+              <tr>
+                <th class="center">Clients</th>
+                <th class="num">Transactions (10s)</th>
+                <th class="num">TPS</th>
+                <th class="num">Avg Latency</th>
+                <th class="num">Failed Txns</th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr>
+                <td class="center"><strong>8</strong></td>
+                <td class="num">10,090</td>
+                <td class="num"><strong>1,011.0</strong></td>
+                <td class="num"><code>7.91 ms</code></td>
+                <td class="num"><span class="badge badge-green">0</span></td>
+              </tr>
+              <tr>
+                <td class="center"><strong>16</strong></td>
+                <td class="num">10,195</td>
+                <td class="num"><strong>1,022.8</strong></td>
+                <td class="num"><code>15.64 ms</code></td>
+                <td class="num"><span class="badge badge-green">0</span></td>
+              </tr>
+              <tr>
+                <td class="center"><strong>32</strong></td>
+                <td class="num">10,871</td>
+                <td class="num"><strong>1,094.3</strong></td>
+                <td class="num"><code>29.24 ms</code></td>
+                <td class="num"><span class="badge badge-green">0</span></td>
+              </tr>
+              <tr>
+                <td class="center"><strong>64</strong></td>
+                <td class="num">11,075</td>
+                <td class="num"><strong>1,115.3</strong></td>
+                <td class="num"><code>57.38 ms</code></td>
+                <td class="num"><span class="badge badge-green">0</span></td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+      </div>
+
+      <h3>Test 4: Heavy WAL Storm + Hard Failover (40 Concurrent Writers)</h3>
+      <p>
+        To see how saturated WAL pipelines affect recovery time, Test 4 combined <code>24</code> <code>pgbench</code> writers with <code>16</code> concurrent <code>4KB</code> checksummed writers (<strong>40 simultaneous write clients</strong>), generating <strong>14.69 MB of WAL</strong> (LSN <code>0/1C1ABD50</code> → <code>0/1D05D668</code>). We force-killed the primary (<code>pg-lab-2</code>) mid-storm after <code>829</code> 4KB writes.
+      </p>
+      <p>
+        <code>pg-lab-1</code> promoted and opened for writes in <strong>17.62s</strong> (with a client write gap of <strong>16.36s</strong>), and full 3/3 cluster recovery finished in <strong>28.97s</strong>. Verification on <code>pg-lab-1</code> confirmed <strong>1,317 / 1,317</strong> ACKed 4KB rows intact (<code>973</code> from <code>pg-lab-2</code>, <code>344</code> from <code>pg-lab-1</code>), with <strong>0 missing rows</strong> and <strong>0 corrupted checksums</strong>.
+      </p>
+
+      <div class="diagram-card">
+        <div class="diagram-title">
+          <span>RTO Scaling · Light/Medium Load (Test 2) vs. Heavy WAL Storm (Test 4)</span>
+          <span>RPO = 0 in both</span>
+        </div>
+
+        <div class="rto-group">
+          <div class="rto-label-row">
+            <span><strong>Test 2</strong> · 8 writers (~145 TPS)</span>
+            <span style="font-family: var(--font-mono); font-size: 0.8rem;">Promo: <strong>2.17s</strong> · Write gap: <code>2.75s</code> · 3/3 Rejoin: <strong>12.44s</strong></span>
+          </div>
+          <div class="rto-track">
+            <div class="rto-promo" style="width: 7.5%; background: var(--green);" title="2.17s Promotion">2.17s</div>
+            <div class="rto-rejoin" style="width: 35.4%; background: var(--accent-soft); border-right: 2px solid var(--accent);" title="12.44s Total 3/3 Recovery">12.44s full 3/3</div>
+          </div>
+        </div>
+
+        <div class="rto-group">
+          <div class="rto-label-row">
+            <span><strong>Test 4</strong> · 40 writers (<code>14.69 MB</code> WAL storm)</span>
+            <span style="font-family: var(--font-mono); font-size: 0.8rem;">Promo: <strong>17.62s</strong> · Write gap: <code>16.36s</code> · 3/3 Rejoin: <strong>28.97s</strong></span>
+          </div>
+          <div class="rto-track">
+            <div class="rto-promo" style="width: 60.8%; background: var(--amber);" title="17.62s Promotion">17.62s promotion (WAL replay)</div>
+            <div class="rto-rejoin" style="width: 39.2%; background: var(--accent-soft);" title="28.97s Total 3/3 Recovery">28.97s full 3/3</div>
+          </div>
+        </div>
+      </div>
+
+      <!-- Callout: RPO=0 vs RTO -->
+      <div class="callout callout-blue">
+        <div class="callout-header">Key Insight · RPO = 0 Holds Steady, But RTO Scales With Queued WAL</div>
+        <p>
+          Under light/medium load, hard failover promoted a standby in <strong>2.17s</strong>. Under a <code>14.69 MB</code> WAL storm across 40 writers, promotion jumped 8× to <strong>17.62s</strong> because CNPG first had to detect the unresponsive primary and then wait for the target standby to finish replaying all queued WAL up to the latest flushed LSN before accepting writes.
+        </p>
+        <p>
+          Crucially, <strong>RPO remained strictly 0</strong> in both tests. When sizing production SLOs, treat failover RTO as a function of peak WAL generation and replay depth—not a fixed two-second constant—and deploy a connection pooler to keep active backends near the <code>16–32</code> sweet spot.
+        </p>
+      </div>
+    </section>
+
+    <!-- Section 4: Quorum Boundary & CAP Theorem (Test 5) -->
+    <section id="quorum">
+      <div class="section-eyebrow">Section 04 · Test 5</div>
+      <h2>The Quorum Boundary: CAP Theorem &amp; SyncRep Blocking</h2>
+      <p>
+        With <code>synchronous: any 1</code> across 3 instances, the cluster needs at least one live standby to acknowledge writes. Test 5 deliberately pushed right up to—and past—that quorum threshold.
+      </p>
+
+      <div class="two-col">
+        <div class="card" style="border-top: 3px solid var(--green);">
+          <div class="card-title">
+            <span>Phase 1 · Kill 1 Standby (<code>pg-lab-2</code>)</span>
+            <span class="badge badge-green">0s Interruption</span>
+          </div>
+          <p style="font-size: 0.92rem;">
+            A synchronous <code>INSERT</code> executed during the loss of <code>pg-lab-2</code> completed cleanly in <strong>137ms</strong> with zero interruption. Because <code>pg-lab-3</code> remained online and streaming, the <code>any 1</code> quorum stayed satisfied.
+          </p>
+        </div>
+
+        <div class="card" style="border-top: 3px solid var(--amber);">
+          <div class="card-title">
+            <span>Phase 2 · Kill Both Standbys (<code>pg-lab-2</code> &amp; <code>pg-lab-3</code>)</span>
+            <span class="badge badge-amber">2.17s Stall → RC=0</span>
+          </div>
+          <p style="font-size: 0.92rem;">
+            When only primary <code>pg-lab-1</code> remained, it accepted the <code>INSERT</code> and immediately paused on <code>wait_event_type = IPC, wait_event = SyncRep</code> inside <code>pg_stat_activity</code>. As soon as Kubernetes/CNPG restarted one standby (<strong>2.17s</strong>), the blocked transaction automatically unblocked and committed (<code>RC=0</code>) with zero errors, zero data loss, and full 3/3 recovery in <strong>~15s</strong> (<code>0 B</code> lag).
+          </p>
+        </div>
+      </div>
+
+      <div class="callout callout-purple">
+        <div class="callout-header">CAP Theorem Limit · Choosing Consistency (CP) Over Split-Brain</div>
+        <p>
+          An <code>any 1</code> quorum on 3 nodes tolerates <strong>1 node failure</strong> (either the primary or 1 standby) with zero data loss and zero or minimal write interruption. If <strong>2 standbys fail simultaneously</strong>, synchronous replication explicitly chooses <strong>Consistency and Durability over Availability (CP)</strong>: writes pause on <code>IPC / SyncRep</code> rather than committing un-replicated data that could vanish or split-brain.
+        </p>
+        <p>
+          <strong>Production takeaway:</strong> Always spread your 3 PostgreSQL pods across <strong>3 separate failure domains</strong> (Availability Zones or worker nodes) using <code>topologySpreadConstraints</code> or pod anti-affinity so a single node reboot or AZ outage never takes down two standbys at once.
+        </p>
+      </div>
+    </section>
+
+    <!-- Section 5: Before vs After PgBouncer + Tuning + Grafana -->
+    <section id="pgbouncer">
+      <div class="section-eyebrow">Section 05 · Eliminating the Connection Ceiling</div>
+      <h2>Before vs. After: PgBouncer Pooler, PostgreSQL Tuning &amp; Live Grafana Evidence</h2>
+      <p>
+        Tests 3 and 4 revealed two structural ceilings when clients connected directly to the primary service (<code>pg-lab-rw</code>): throughput plateaued near ~1,115 TPS while latency spiraled upward, and unpooled client bursts hit PostgreSQL's hard connection limit. In a 25-second direct benchmark, <strong>80 concurrent clients crashed outright</strong> with <code>FATAL: sorry, too many clients already</code>, and Grafana lit up red at <strong>81 active PostgreSQL backend connections</strong>.
+      </p>
+      <p>
+        To fix this without sacrificing synchronous durability (keeping <code>2</code> streaming sync replicas), we applied three coordinated changes across the cluster:
+      </p>
+
+      <div class="config-grid">
+        <div class="config-card">
+          <span class="config-file">monitoring.yaml</span>
+          <h4>Prometheus + Grafana</h4>
+          <ul class="kv-mini">
+            <li>Prometheus <code>v3.2.1</code> (5s scrape)</li>
+            <li>CNPG exporter port <code>9187</code></li>
+            <li>Pooler exporter port <code>9127</code></li>
+            <li>Grafana <code>11.5.2</code> dashboard</li>
+          </ul>
+        </div>
+
+        <div class="config-card">
+          <span class="config-file">pg-cluster.yaml</span>
+          <h4>PostgreSQL 17 Tuning</h4>
+          <ul class="kv-mini">
+            <li><code>shared_buffers: 512MB</code></li>
+            <li><code>effective_cache_size: 1GB</code></li>
+            <li><code>wal_buffers: 16MB</code></li>
+            <li><code>max_wal_size: 2GB</code></li>
+            <li><code>checkpoint_completion_target: 0.9</code></li>
+            <li><code>random_page_cost: 1.1</code></li>
+            <li><code>max_connections: 200</code></li>
+          </ul>
+        </div>
+
+        <div class="config-card">
+          <span class="config-file">pooler-rw.yaml</span>
+          <h4>CNPG Pooler (PgBouncer)</h4>
+          <ul class="kv-mini">
+            <li>Service: <code>pg-lab-pooler-rw</code></li>
+            <li><code>type: rw</code></li>
+            <li>Mode: <code>transaction</code> pooling</li>
+            <li><code>default_pool_size: 25</code></li>
+            <li><code>max_client_conn: 500</code></li>
+          </ul>
+        </div>
+      </div>
+
+      <h3>Benchmark Comparison (25-Second Runs)</h3>
+      <div class="table-card">
+        <div class="table-wrap">
+          <table>
+            <thead>
+              <tr>
+                <th>Metric</th>
+                <th>BEFORE (Direct to <code>pg-lab-rw</code>, Un-tuned)</th>
+                <th>AFTER (<code>pg-lab-pooler-rw</code> PgBouncer + Tuned)</th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr>
+                <td><strong>64 concurrent clients (25s)</strong></td>
+                <td><code>1,096.05 TPS</code> · <code>58.39 ms</code> avg<div class="cell-note"><code>0</code> failed</div></td>
+                <td><code>913.86 TPS</code> · <code>70.03 ms</code> avg<div class="cell-note"><code>0</code> failed</div></td>
+              </tr>
+              <tr>
+                <td><strong>80 concurrent clients</strong></td>
+                <td><span class="badge badge-red">CRASHED</span><div class="cell-note"><code>FATAL: sorry, too many clients already</code></div></td>
+                <td><span class="badge badge-green">0 errors</span></td>
+              </tr>
+              <tr>
+                <td><strong>200 concurrent clients (25s)</strong></td>
+                <td><span class="badge badge-red">Impossible</span><div class="cell-note">Hard connection limit</div></td>
+                <td><span class="badge badge-green">0 failed (0.000%)</span><div class="cell-note"><code>929.75 TPS</code> · <code>22,882</code> txns</div></td>
+              </tr>
+              <tr>
+                <td><strong>Peak PG Backend Connections</strong></td>
+                <td><span class="badge badge-red">81 (RED)</span><div class="cell-note">Near <code>max_connections</code> exhaustion</div></td>
+                <td><span class="badge badge-green">26 (GREEN)</span><div class="cell-note"><code>3.1×</code> fewer PG backends serving 200 clients</div></td>
+              </tr>
+              <tr>
+                <td><strong>Peak WAL Generation Rate</strong></td>
+                <td><code>4.71 MB/s</code></td>
+                <td><strong><code>5.12 MB/s</code></strong></td>
+              </tr>
+              <tr>
+                <td><strong>Streaming Sync Replicas</strong></td>
+                <td><code>2</code></td>
+                <td><code>2</code></td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+      </div>
+
+      <div class="callout callout-green">
+        <div class="callout-header">Trade-off Analysis · Why a Small Hop Tax Eliminates Catastrophic Crashes</div>
+        <p>
+          Routing through PgBouncer adds one extra network/protocol hop, which trims 64-client throughput slightly (<code>1,096.05 → 913.86 TPS</code>, <code>58.39 ms → 70.03 ms</code>). In return, it completely eliminates connection-storm failures: the cluster scales effortlessly from a hard crash at <code>80</code> clients to <strong>200 concurrent clients completing 22,882 transactions with 0.000% errors</strong>, while cutting PostgreSQL backend memory and process pressure by <strong>3.1× (81 → 26 backends)</strong>.
+        </p>
+      </div>
+
+      <h3>Grafana Telemetry: Before vs. After</h3>
+      <p>
+        The auto-provisioned <code>CloudNativePG (pg-lab) — Performance &amp; HA</code> dashboard captures the architectural difference visually. Click either dashboard screenshot below to inspect the panels full-screen.
+      </p>
+
+      <div class="figure-stack">
+        <figure class="figure-card figure-before">
+          <div class="figure-bar">
+            <span class="figure-status"><span class="dot-red" aria-hidden="true"></span>BEFORE · Direct to <code>pg-lab-rw</code> (Un-tuned)</span>
+            <button class="zoom-hint" type="button" data-zoom-src="cnpg-dashboard-before.png" data-zoom-title="BEFORE — Direct to pg-lab-rw (81 PG Backends Red Alert)">Click to zoom</button>
+          </div>
+          <div class="figure-img-wrap" data-zoom-src="cnpg-dashboard-before.png" data-zoom-title="BEFORE — Direct to pg-lab-rw (81 PG Backends Red Alert)">
+            <img src="cnpg-dashboard-before.png" alt="Grafana dashboard before PgBouncer showing Peak PG Backends in red alert at 81, Peak WAL Rate at 4.71 MB/s, and 2 streaming sync replicas" />
+          </div>
+          <figcaption>
+            <strong>Before (Direct Connections, Red Alert at 81 PG Backends):</strong> Without a pooler, every application session opened a dedicated PostgreSQL backend process on <code>pg-lab-1</code>, driving <em>Peak PG Backends</em> into red alert at <strong>81</strong> (<code>4.71 MB/s</code> peak WAL rate, <code>2</code> sync replicas) right before exhausting connection slots and crashing at <strong>80</strong> concurrent clients.
+          </figcaption>
+        </figure>
+
+        <figure class="figure-card figure-after">
+          <div class="figure-bar">
+            <span class="figure-status"><span class="dot-green" aria-hidden="true"></span>AFTER · <code>pg-lab-pooler-rw</code> (PgBouncer + Tuned PG 17)</span>
+            <button class="zoom-hint" type="button" data-zoom-src="cnpg-dashboard-after.png" data-zoom-title="AFTER — PgBouncer Pooler + Tuned PG 17 (200 Clients -> 26 PG Backends Green)">Click to zoom</button>
+          </div>
+          <div class="figure-img-wrap" data-zoom-src="cnpg-dashboard-after.png" data-zoom-title="AFTER — PgBouncer Pooler + Tuned PG 17 (200 Clients -> 26 PG Backends Green)">
+            <img src="cnpg-dashboard-after.png" alt="Grafana dashboard after PgBouncer showing Peak PG Backends in green at 26 while PgBouncer Client Connections peaks at 200, Peak WAL Rate at 5.12 MB/s, and 2 streaming sync replicas" />
+          </div>
+          <figcaption>
+            <strong>After (PgBouncer Transaction Pooling, 200 Clients → 26 PG Backends Green):</strong> In the <em>PostgreSQL Backend Connections vs PgBouncer Clients</em> panel, orange <code>PgBouncer Client Conns (total)</code> spikes cleanly up to <strong>200</strong> concurrent clients with <strong>0 failed transactions</strong> (<code>929.75 TPS</code>, <code>22,882</code> txns), while the green <code>PG Backends (pg-lab-1)</code> line remains pinned safely at <strong>26</strong>—a <strong>3.1× reduction</strong> in backend pressure even as peak WAL generation climbs to <strong>5.12 MB/s</strong>.
+          </figcaption>
+        </figure>
+      </div>
+    </section>
+
+    <!-- Section 6: Production Takeaways -->
+    <section id="takeaways">
+      <div class="section-eyebrow">Section 06 · Production Checklist</div>
+      <h2>What to Apply in Production</h2>
+      <p>
+        Putting all five tests and the pooler benchmark together leaves a clear four-point blueprint for running synchronous CloudNativePG clusters reliably in production:
+      </p>
+
+      <div class="checklist-grid">
+        <div class="check-card">
+          <span class="check-num">01 · POOLING</span>
+          <h3>Put CNPG <code>Pooler</code> in Front of Writes</h3>
+          <p>
+            Configure PgBouncer in <code>transaction</code> mode (<code>default_pool_size: 25</code>, <code>max_client_conn: 500</code>) in front of <code>pg-lab-rw</code> to hold active PostgreSQL backends near the <code>16–32</code> concurrency sweet spot and stop client bursts from crashing <code>max_connections</code>.
+          </p>
+        </div>
+
+        <div class="check-card">
+          <span class="check-num">02 · RETRIES</span>
+          <h3>Make Write Retries Idempotent</h3>
+          <p>
+            Test 2 proved an un-ACKed write can still commit if <code>SIGKILL</code> hits right after sync WAL confirmation (<code>1,088</code> ACKed vs. <code>1,089</code> stored). Pair connection-drop retry loops with <code>INSERT ... ON CONFLICT DO NOTHING</code> or idempotency keys.
+          </p>
+        </div>
+
+        <div class="check-card">
+          <span class="check-num">03 · RTO SIZING</span>
+          <h3>Budget Failover SLOs for WAL Depth</h3>
+          <p>
+            Synchronous <code>any 1</code> preserved <code>RPO = 0</code> across every test, but promotion RTO expanded from <code>2.17s</code> to <code>17.62s</code> under a <code>14.69 MB</code> WAL storm while the standby replayed WAL to the latest LSN. Test failover under peak WAL load, not idle state.
+          </p>
+        </div>
+
+        <div class="check-card">
+          <span class="check-num">04 · TOPOLOGY</span>
+          <h3>Spread Pods Across 3 Failure Domains</h3>
+          <p>
+            Losing 1 standby is invisible (<code>137ms</code> write), but losing 2 standbys simultaneously pauses writes on <code>IPC / SyncRep</code> until a standby returns. Enforce <code>topologySpreadConstraints</code> or pod anti-affinity across 3 AZs/worker nodes.
+          </p>
+        </div>
+      </div>
+    </section>
+
+    <footer class="post-footer">
+      <span>Source report: <code>/home/toan/Dropbox/home-omarchy-docs/CNPG-Switchover-Lab-Report.md</code></span>
+      <span>Lab workspace: <code>/home/toan/Work/platform-engineering/cnpg-switchover-lab</code></span>
+    </footer>
+  </main>
+
+  <!-- Image Lightbox -->
+  <div class="lightbox" id="lightbox" role="dialog" aria-modal="true" aria-labelledby="lightboxTitle">
+    <div class="lightbox-inner">
+      <div class="lightbox-top">
+        <span id="lightboxTitle">Dashboard Preview</span>
+        <button class="lightbox-close" id="lightboxClose" type="button">Close (Esc)</button>
+      </div>
+      <img id="lightboxImg" src="" alt="" />
+    </div>
+  </div>
+
+  <script>
+    (function () {
+      const root = document.documentElement;
+      const toggleBtn = document.getElementById("themeToggle");
+      const themeLabel = document.getElementById("themeLabel");
+      const themeIcon = document.getElementById("themeIcon");
+
+      const sunSvg = '<circle cx="12" cy="12" r="5"></circle><line x1="12" y1="1" x2="12" y2="3"></line><line x1="12" y1="21" x2="12" y2="23"></line><line x1="4.22" y1="4.22" x2="5.64" y2="5.64"></line><line x1="18.36" y1="18.36" x2="19.78" y2="19.78"></line><line x1="1" y1="12" x2="3" y2="12"></line><line x1="21" y1="12" x2="23" y2="12"></line><line x1="4.22" y1="19.78" x2="5.64" y2="18.36"></line><line x1="18.36" y1="5.64" x2="19.78" y2="4.22"></line>';
+      const moonSvg = '<path d="M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z"></path>';
+
+      function applyTheme(theme) {
+        root.setAttribute("data-theme", theme);
+        const isDark = theme === "dark";
+        themeLabel.textContent = isDark ? "Light" : "Dark";
+        themeIcon.innerHTML = isDark ? sunSvg : moonSvg;
+        try {
+          localStorage.setItem("cnpg-blog-theme", theme);
+        } catch (e) {}
+      }
+
+      let savedTheme = "light";
+      try {
+        const paramTheme = new URLSearchParams(window.location.search).get("theme");
+        if (paramTheme === "dark" || paramTheme === "light") {
+          savedTheme = paramTheme;
+        } else {
+          const stored = localStorage.getItem("cnpg-blog-theme");
+          if (stored === "dark" || stored === "light") {
+            savedTheme = stored;
+          }
+        }
+      } catch (e) {}
+      applyTheme(savedTheme);
+
+      toggleBtn.addEventListener("click", function () {
+        const current = root.getAttribute("data-theme") === "dark" ? "dark" : "light";
+        applyTheme(current === "dark" ? "light" : "dark");
+      });
+
+      // Reading progress bar
+      const progressBar = document.getElementById("progressBar");
+      function updateProgress() {
+        const docHeight = document.documentElement.scrollHeight - window.innerHeight;
+        const pct = docHeight > 0 ? Math.min(100, Math.max(0, (window.scrollY / docHeight) * 100)) : 0;
+        progressBar.style.width = pct.toFixed(1) + "%";
+      }
+      window.addEventListener("scroll", updateProgress, { passive: true });
+      updateProgress();
+
+      // Screenshot lightbox
+      const lightbox = document.getElementById("lightbox");
+      const lightboxImg = document.getElementById("lightboxImg");
+      const lightboxTitle = document.getElementById("lightboxTitle");
+      const lightboxClose = document.getElementById("lightboxClose");
+
+      function openLightbox(src, title) {
+        lightboxImg.src = src;
+        lightboxImg.alt = title;
+        lightboxTitle.textContent = title;
+        lightbox.classList.add("open");
+      }
+
+      function closeLightbox() {
+        lightbox.classList.remove("open");
+      }
+
+      document.querySelectorAll("[data-zoom-src]").forEach(function (el) {
+        el.addEventListener("click", function () {
+          openLightbox(el.getAttribute("data-zoom-src"), el.getAttribute("data-zoom-title") || "Dashboard");
+        });
+      });
+
+      lightboxClose.addEventListener("click", closeLightbox);
+      lightbox.addEventListener("click", function (e) {
+        if (e.target === lightbox) closeLightbox();
+      });
+      document.addEventListener("keydown", function (e) {
+        if (e.key === "Escape" && lightbox.classList.contains("open")) closeLightbox();
+      });
+    })();
+  </script>
+</body>
+</html>
